@@ -5,6 +5,7 @@ import {
   setAuthToken,
   clearAuthToken,
   authFetch,
+  skyguardApi,
 } from '../../services/skyguardApi';
 
 interface AuthContextType {
@@ -69,6 +70,19 @@ const INITIAL_SESSIONS: UserSession[] = [
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+const REVOKED_SESSIONS_KEY = 'skyguard_revoked_sessions';
+
+function readRevokedSessionIds(): string[] {
+  try {
+    if (typeof window === 'undefined') return [];
+    const raw = localStorage.getItem(REVOKED_SESSIONS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<UserProfile | null>(() => {
     try {
@@ -89,7 +103,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     return null;
   });
-  const [sessions, setSessions] = useState<UserSession[]>(INITIAL_SESSIONS);
+  const [sessions, setSessions] = useState<UserSession[]>(() => {
+    const revoked = new Set(readRevokedSessionIds());
+    return INITIAL_SESSIONS.filter((s) => !revoked.has(s.id));
+  });
   const [isLoading, setIsLoading] = useState<boolean>(() => Boolean(typeof window !== 'undefined' && getAuthToken()));
 
   // Validate persisted bearer session against server on boot
@@ -103,15 +120,35 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     authFetch('/api/auth/session')
       .then(async (res) => {
         if (!active) return;
-        if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
           clearAuthToken();
           localStorage.removeItem('skyguard_auth_user');
           setUser(null);
           return;
         }
+        if (!res.ok) {
+          return;
+        }
         const data = await res.json();
         if (data?.authenticated && data?.user) {
-          setUser({ ...data.user, activeSessions: INITIAL_SESSIONS });
+          let nextSessions = INITIAL_SESSIONS;
+          try {
+            const wsUi = await skyguardApi.getWorkspaceUiState();
+            const revokedFromServer = wsUi?.workspaceUiState?.revokedSessionIds;
+            if (Array.isArray(revokedFromServer)) {
+              localStorage.setItem(REVOKED_SESSIONS_KEY, JSON.stringify(revokedFromServer));
+              const revokedSet = new Set(revokedFromServer);
+              nextSessions = INITIAL_SESSIONS.filter((s) => !revokedSet.has(s.id));
+            } else {
+              const localRevoked = new Set(readRevokedSessionIds());
+              nextSessions = INITIAL_SESSIONS.filter((s) => !localRevoked.has(s.id));
+            }
+          } catch {
+            const localRevoked = new Set(readRevokedSessionIds());
+            nextSessions = INITIAL_SESSIONS.filter((s) => !localRevoked.has(s.id));
+          }
+          setSessions(nextSessions);
+          setUser({ ...data.user, activeSessions: nextSessions });
         } else {
           clearAuthToken();
           localStorage.removeItem('skyguard_auth_user');
@@ -280,12 +317,48 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const persistRevokedSessions = (ids: string[]) => {
+    try {
+      localStorage.setItem(REVOKED_SESSIONS_KEY, JSON.stringify(ids));
+    } catch {
+      // ignore storage errors
+    }
+    if (getAuthToken()) {
+      skyguardApi.saveWorkspaceUiState({ revokedSessionIds: ids }).catch(() => {});
+    }
+  };
+
   const revokeSession = (sessionId: string) => {
     setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+    const nextRevoked = Array.from(new Set([...readRevokedSessionIds(), sessionId]));
+    persistRevokedSessions(nextRevoked);
+    if (getAuthToken()) {
+      skyguardApi
+        .postAuditRecord({
+          action: 'SESSION_REVOKED',
+          entity: 'auth_session',
+          entityId: sessionId,
+          metadata: { sessionId },
+        })
+        .catch(() => {});
+    }
   };
 
   const terminateOtherSessions = () => {
+    const otherIds = INITIAL_SESSIONS.filter((s) => !s.isCurrent).map((s) => s.id);
     setSessions((prev) => prev.filter((s) => s.isCurrent));
+    const nextRevoked = Array.from(new Set([...readRevokedSessionIds(), ...otherIds]));
+    persistRevokedSessions(nextRevoked);
+    if (getAuthToken()) {
+      skyguardApi
+        .postAuditRecord({
+          action: 'ALL_REMOTE_SESSIONS_TERMINATED',
+          entity: 'auth_session',
+          entityId: 'bulk_revocation',
+          metadata: { revokedIds: otherIds },
+        })
+        .catch(() => {});
+    }
   };
 
   const canAccessModule = (module: 'security_config' | 'alerts_incidents' | 'privacy_governance' | 'full_admin' | 'read_only'): boolean => {

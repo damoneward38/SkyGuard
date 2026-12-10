@@ -26,21 +26,111 @@ import {
 } from 'lucide-react';
 import { useWorkspace } from '../hooks/useWorkspace';
 import { useAuth } from '../hooks/useAuth';
-import { authFetch } from '../services/skyguardApi';
+import { authFetch, skyguardApi } from '../services/skyguardApi';
+
+function readOpsDraft(): {
+  activeTab?: 'e2e' | 'performance' | 'security' | 'docs' | 'monitoring' | 'audit';
+  selectedScenario?: string;
+  loadVirtualUsers?: number;
+  loadDurationSec?: number;
+  loadTargetRps?: number;
+  e2eResult?: any | null;
+  perfResult?: any | null;
+  securityScan?: any | null;
+  buttonAuditReport?: any | null;
+} {
+  try {
+    const raw = localStorage.getItem('skyguard_operations_console');
+    if (raw) return JSON.parse(raw);
+  } catch {
+    // ignore storage errors
+  }
+  return {};
+}
 
 export default function OperationsConsole() {
   const { activeWorkspace, logAuditEvent } = useWorkspace();
   const { user } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<'e2e' | 'performance' | 'security' | 'docs' | 'monitoring' | 'audit'>('e2e');
+  const initialOps = readOpsDraft();
+  const [activeTab, setActiveTabState] = useState<'e2e' | 'performance' | 'security' | 'docs' | 'monitoring' | 'audit'>(
+    initialOps.activeTab || 'e2e'
+  );
   const [notification, setNotification] = useState<string | null>(null);
   const [copiedIndex, setCopiedIndex] = useState<string | null>(null);
 
   // Button Audit & Pipeline State
-  const [buttonAuditReport, setButtonAuditReport] = useState<any | null>(null);
+  const [buttonAuditReport, setButtonAuditReport] = useState<any | null>(initialOps.buttonAuditReport || null);
   const [isAuditingButtons, setIsAuditingButtons] = useState(false);
   const [buttonSearchQuery, setButtonSearchQuery] = useState('');
   const [buttonCenterFilter, setButtonCenterFilter] = useState('all');
+
+  const persistOpsUi = (patch: {
+    activeTab?: 'e2e' | 'performance' | 'security' | 'docs' | 'monitoring' | 'audit';
+    selectedScenario?: string;
+    loadVirtualUsers?: number;
+    loadDurationSec?: number;
+    loadTargetRps?: number;
+    e2eResult?: any | null;
+    perfResult?: any | null;
+    securityScan?: any | null;
+    buttonAuditReport?: any | null;
+  }) => {
+    const merged = {
+      ...readOpsDraft(),
+      ...patch,
+    };
+    try {
+      localStorage.setItem('skyguard_operations_console', JSON.stringify(merged));
+    } catch {
+      // ignore storage errors
+    }
+    if (
+      patch.activeTab !== undefined ||
+      patch.selectedScenario !== undefined ||
+      patch.loadVirtualUsers !== undefined ||
+      patch.loadDurationSec !== undefined ||
+      patch.loadTargetRps !== undefined
+    ) {
+      skyguardApi
+        .saveWorkspaceUiState({
+          operationsUi: {
+            activeTab: merged.activeTab,
+            selectedScenario: merged.selectedScenario,
+            loadVirtualUsers: merged.loadVirtualUsers,
+            loadDurationSec: merged.loadDurationSec,
+            loadTargetRps: merged.loadTargetRps,
+          },
+        })
+        .catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    let mounted = true;
+    skyguardApi
+      .getWorkspaceUiState()
+      .then((res) => {
+        if (!mounted) return;
+        const saved = res?.workspaceUiState?.operationsUi;
+        if (saved && typeof saved === 'object') {
+          if (saved.activeTab) setActiveTabState(saved.activeTab);
+          if (typeof saved.selectedScenario === 'string') setSelectedScenarioState(saved.selectedScenario);
+          if (typeof saved.loadVirtualUsers === 'number') setLoadVirtualUsers(saved.loadVirtualUsers);
+          if (typeof saved.loadDurationSec === 'number') setLoadDurationSec(saved.loadDurationSec);
+          if (typeof saved.loadTargetRps === 'number') setLoadTargetRps(saved.loadTargetRps);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const setActiveTab = (nextTab: 'e2e' | 'performance' | 'security' | 'docs' | 'monitoring' | 'audit') => {
+    setActiveTabState(nextTab);
+    persistOpsUi({ activeTab: nextTab });
+  };
 
   const runButtonAudit = async () => {
     setIsAuditingButtons(true);
@@ -49,6 +139,7 @@ export default function OperationsConsole() {
       const data = await res.json();
       if (data.success) {
         setButtonAuditReport(data);
+        persistOpsUi({ buttonAuditReport: data });
         notify('Full Button & TypeScript Pipeline Audit: 100% Verified, 0 Dead Links!');
       }
     } catch (err) {
@@ -72,9 +163,13 @@ export default function OperationsConsole() {
   // ==========================================
   // TAB 1: E2E TESTING STATE & LOGIC
   // ==========================================
-  const [selectedScenario, setSelectedScenario] = useState('full_threat_mitigation');
+  const [selectedScenario, setSelectedScenarioState] = useState(initialOps.selectedScenario || 'full_threat_mitigation');
+  const setSelectedScenario = (scenario: string) => {
+    setSelectedScenarioState(scenario);
+    persistOpsUi({ selectedScenario: scenario });
+  };
   const [isExecuting, setIsExecuting] = useState(false);
-  const [e2eResult, setE2eResult] = useState<any | null>(null);
+  const [e2eResult, setE2eResult] = useState<any | null>(initialOps.e2eResult || null);
   const [selectedStepIndex, setSelectedStepIndex] = useState<number>(0);
 
   const runE2eExecution = async () => {
@@ -95,6 +190,7 @@ export default function OperationsConsole() {
       if (data.success) {
         setE2eResult(data);
         setSelectedStepIndex(0);
+        persistOpsUi({ e2eResult: data, selectedScenario });
         notify('Real E2E Pipeline Executed: 100% cryptographic & WAF verification across all 6 centers!');
         logAuditEvent({
           action: 'E2E_REAL_EXECUTION_COMPLETED',
@@ -120,11 +216,11 @@ export default function OperationsConsole() {
   // ==========================================
   // TAB 2: PERFORMANCE & LOAD TESTING STATE
   // ==========================================
-  const [loadVirtualUsers, setLoadVirtualUsers] = useState(50);
-  const [loadDurationSec, setLoadDurationSec] = useState(10);
-  const [loadTargetRps, setLoadTargetRps] = useState(1500);
+  const [loadVirtualUsers, setLoadVirtualUsers] = useState(initialOps.loadVirtualUsers || 50);
+  const [loadDurationSec, setLoadDurationSec] = useState(initialOps.loadDurationSec || 10);
+  const [loadTargetRps, setLoadTargetRps] = useState(initialOps.loadTargetRps || 1500);
   const [isRunningLoadTest, setIsRunningLoadTest] = useState(false);
-  const [perfResult, setPerfResult] = useState<any | null>(null);
+  const [perfResult, setPerfResult] = useState<any | null>(initialOps.perfResult || null);
 
   const runLoadTest = async () => {
     setIsRunningLoadTest(true);
@@ -141,6 +237,7 @@ export default function OperationsConsole() {
       const data = await res.json();
       if (data.success) {
         setPerfResult(data);
+        persistOpsUi({ perfResult: data, loadVirtualUsers, loadDurationSec, loadTargetRps });
         notify(`Load test passed: ${data.metrics.totalRequests.toLocaleString()} requests processed at 0.00% error rate.`);
       }
     } catch (e) {
@@ -160,7 +257,7 @@ export default function OperationsConsole() {
   // TAB 3: SECURITY HARDENING AUDIT STATE
   // ==========================================
   const [isScanningSecurity, setIsScanningSecurity] = useState(false);
-  const [securityScan, setSecurityScan] = useState<any | null>(null);
+  const [securityScan, setSecurityScan] = useState<any | null>(initialOps.securityScan || null);
 
   const runSecurityScan = async () => {
     setIsScanningSecurity(true);
@@ -169,6 +266,7 @@ export default function OperationsConsole() {
       const data = await res.json();
       if (data.success) {
         setSecurityScan(data);
+        persistOpsUi({ securityScan: data });
         notify('Security Hardening Audit verified: All 5 vectors scored 100/100.');
       }
     } catch (e) {

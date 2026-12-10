@@ -32,7 +32,7 @@ import {
   Image as ImageIcon
 } from 'lucide-react';
 import { whiteLabelInfo } from '../data/features';
-import { skyguardApi } from '../services/skyguardApi';
+import { authFetch, getAuthToken, skyguardApi } from '../services/skyguardApi';
 import { WhiteLabelSettings } from '../types';
 
 export const DEFAULT_WHITE_LABEL_SETTINGS: WhiteLabelSettings = {
@@ -103,6 +103,7 @@ export default function WhiteLabel() {
   });
 
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Quote form state
@@ -116,28 +117,53 @@ export default function WhiteLabel() {
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
+    if (!getAuthToken()) return;
+    let mounted = true;
+    authFetch('/api/whitelabel')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!mounted || !data?.config) return;
+        setSettings((prev) => ({
+          ...DEFAULT_WHITE_LABEL_SETTINGS,
+          ...prev,
+          ...data.config,
+          emailBranding: { ...DEFAULT_WHITE_LABEL_SETTINGS.emailBranding, ...(prev.emailBranding || {}), ...(data.config.emailBranding || {}) },
+          reportBranding: { ...DEFAULT_WHITE_LABEL_SETTINGS.reportBranding, ...(prev.reportBranding || {}), ...(data.config.reportBranding || {}) },
+          loginBranding: { ...DEFAULT_WHITE_LABEL_SETTINGS.loginBranding, ...(prev.loginBranding || {}), ...(data.config.loginBranding || {}) },
+          customSupport: { ...DEFAULT_WHITE_LABEL_SETTINGS.customSupport, ...(prev.customSupport || {}), ...(data.config.customSupport || {}) },
+        }));
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
     localStorage.setItem('skyguard_whitelabel_settings', JSON.stringify(settings));
   }, [settings]);
 
   const handleSaveSettings = async () => {
+    setErrorMsg(null);
     localStorage.setItem('skyguard_whitelabel_settings', JSON.stringify(settings));
     try {
       await skyguardApi.saveWhiteLabelConfig(settings);
       setSavedSuccess(true);
       setTimeout(() => setSavedSuccess(false), 3000);
-    } catch (err) {
-      console.error('Failed to persist white-label config to backend:', err);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Sign in to publish White-Label branding settings to the sovereign server.');
     }
   };
 
   const handleResetDefaults = async () => {
+    setErrorMsg(null);
     setSettings(DEFAULT_WHITE_LABEL_SETTINGS);
     try {
       await skyguardApi.saveWhiteLabelConfig(DEFAULT_WHITE_LABEL_SETTINGS);
       setSavedSuccess(true);
       setTimeout(() => setSavedSuccess(false), 3000);
-    } catch (err) {
-      console.error('Failed to reset white-label config:', err);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Reset locally; sign in to sync defaults to server.');
     }
   };
 
@@ -157,6 +183,7 @@ export default function WhiteLabel() {
     e.preventDefault();
     if (!name || !email) return;
 
+    setErrorMsg(null);
     setIsSubmitting(true);
     try {
       const addonNames = selectedAddons
@@ -177,8 +204,8 @@ export default function WhiteLabel() {
         },
       });
       setSubmittedProposal(result.proposal);
-    } catch (err) {
-      console.error('White-label proposal submission failed:', err);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'White-label proposal submission failed.');
     } finally {
       setIsSubmitting(false);
     }
@@ -269,6 +296,11 @@ export default function WhiteLabel() {
           <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-mono flex items-center gap-2 animate-in fade-in shadow-sm">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
             <span>White-Label Branding Settings saved and applied across all active enclaves!</span>
+          </div>
+        )}
+        {errorMsg && (
+          <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-mono flex items-center gap-2 shadow-sm">
+            <span>{errorMsg}</span>
           </div>
         )}
 

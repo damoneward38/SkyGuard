@@ -5,7 +5,10 @@ import crypto from 'crypto';
 import { performance } from 'perf_hooks';
 import { createServer as createViteServer } from 'vite';
 import multer from 'multer';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { PDFParse } from 'pdf-parse';
+import mammoth from 'mammoth';
+import JSZip from 'jszip';
 import {
   initialSecurityFindings,
   initialProtectedAssets,
@@ -87,6 +90,14 @@ interface VaultRecord {
   lastScannedAt: string;
   uploadedBy: string;
   digestSummary?: VaultDigestSummary;
+  parser?: string;
+  charactersExtracted?: number;
+  analysisSummary?: string;
+  aiAnalyzed?: boolean;
+  warnings?: string[];
+  threatIntel?: { configured: boolean; provider: string; status: string; stats?: any; error?: string };
+  duplicate?: boolean;
+  duplicateOfId?: string | null;
 }
 
 interface SkyGuardEventRecord {
@@ -172,8 +183,32 @@ interface ScannedEmailRecord {
   scannedAt: string;
 }
 
+interface PipelineRunStepResult {
+  nodeId: string;
+  nodeName: string;
+  type: string;
+  status: string;
+  summary: string;
+  executedAt: string;
+  details?: Record<string, any>;
+}
+
+interface PipelineRunRecord {
+  id: string;
+  pipelineId: string;
+  pipelineName: string;
+  status: 'RUNNING' | 'AWAITING_HUMAN_APPROVAL' | 'COMPLETED' | 'ROLLED_BACK' | 'FAILED';
+  approved: boolean;
+  humanApprovedBy?: string;
+  initiatedBy: string;
+  startedAt: string;
+  finishedAt?: string;
+  results: PipelineRunStepResult[];
+  pendingNode?: SkyGuardPipelineNodeRecord | null;
+}
+
 const skyGuardSessions = new Map<string, { user: any; expiresAt: number }>();
-const SKYGUARD_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const SKYGUARD_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 function hashPasswordScrypt(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -418,7 +453,34 @@ function seedSecurityState() {
     auditLogs: clone(initialAuditLogsSeed),
     orders: clone(initialOrdersSeed),
     pipelines: clone(initialPipelinesSeed),
+    pipelineRuns: [] as PipelineRunRecord[],
     scannedEmails: [] as ScannedEmailRecord[],
+    assistantMessages: [
+      {
+        role: 'assistant',
+        content:
+          'SkyGuard Business Protection Intelligence initialized. Ask about open security findings, saved vault documents, email scan results, compliance posture, or saved pipelines.',
+        timestamp: new Date().toISOString(),
+      },
+    ] as Array<{ role: 'user' | 'assistant'; content: string; timestamp: string }>,
+    inventoryReport: null as Record<string, any> | null,
+    workspaceUiState: {} as Record<string, any>,
+    whiteLabelConfig: {
+      companyName: 'SkyGuard Enterprise',
+      customDomain: 'security.myenterprise.com',
+      primaryColor: '#2563eb',
+      secondaryColor: '#059669',
+      updatedAt: new Date().toISOString(),
+    } as Record<string, any>,
+    monitoringThresholds: {
+      maxApiLatencyMs: 150,
+      maxErrorRatePercent: 0.5,
+      minThroughputRps: 1000,
+      maxThreatVelocityPerMin: 50,
+      enableAutoQuarantine: true,
+      notifySlackOnThresholdBreach: true,
+      notifyPagerDutyCritical: true,
+    },
     users: [] as PersistedUserRecord[],
     sessions: [] as PersistedSessionRecord[],
   };
@@ -468,7 +530,19 @@ function loadSecurityState(): SecurityState {
     if (!Array.isArray(parsed.auditLogs)) parsed.auditLogs = seed.auditLogs;
     if (!Array.isArray(parsed.orders)) parsed.orders = seed.orders;
     if (!Array.isArray(parsed.pipelines)) parsed.pipelines = seed.pipelines;
+    if (!Array.isArray(parsed.pipelineRuns)) parsed.pipelineRuns = [];
     if (!Array.isArray(parsed.scannedEmails)) parsed.scannedEmails = [];
+    if (!Array.isArray(parsed.assistantMessages) || parsed.assistantMessages.length === 0) {
+      parsed.assistantMessages = seed.assistantMessages;
+    }
+    if (typeof parsed.inventoryReport === 'undefined') parsed.inventoryReport = null;
+    if (!parsed.workspaceUiState || typeof parsed.workspaceUiState !== 'object') parsed.workspaceUiState = {};
+    if (!parsed.whiteLabelConfig || typeof parsed.whiteLabelConfig !== 'object') {
+      parsed.whiteLabelConfig = seed.whiteLabelConfig;
+    }
+    if (!parsed.monitoringThresholds || typeof parsed.monitoringThresholds !== 'object') {
+      parsed.monitoringThresholds = seed.monitoringThresholds;
+    }
     if (!Array.isArray(parsed.users)) parsed.users = [];
     if (!Array.isArray(parsed.sessions)) parsed.sessions = [];
     parsed.version = Number(parsed.version) || 2;
@@ -559,6 +633,7 @@ app.get('/api/auth/session', (req: Request, res: Response) => {
     }
     return res.status(401).json({ authenticated: false, user: null });
   }
+  session.expiresAt = Date.now() + SKYGUARD_SESSION_TTL_MS;
   return res.json({
     authenticated: true,
     user: session.user,
@@ -714,18 +789,18 @@ app.get('/api/security/state', (_req: Request, res: Response) => {
   });
 });
 
-app.get('/api/security/:collection', (req: Request, res: Response) => {
+app.get('/api/security/:collection', (req: Request, res: Response, next) => {
   const { collection } = req.params;
   if (!isSecurityCollection(collection)) {
-    return res.status(404).json({ success: false, error: 'Unknown security collection' });
+    return next();
   }
   return res.json({ success: true, collection, items: securityState[collection] });
 });
 
-app.post('/api/security/:collection', (req: Request, res: Response) => {
+app.post('/api/security/:collection', (req: Request, res: Response, next) => {
   const { collection } = req.params;
   if (!isSecurityCollection(collection)) {
-    return res.status(404).json({ success: false, error: 'Unknown security collection' });
+    return next();
   }
   const item = req.body?.item ?? req.body;
   if (!item || typeof item !== 'object' || Array.isArray(item)) {
@@ -737,10 +812,10 @@ app.post('/api/security/:collection', (req: Request, res: Response) => {
   return res.status(201).json({ success: true, collection, item: record });
 });
 
-app.put('/api/security/:collection', (req: Request, res: Response) => {
+app.put('/api/security/:collection', (req: Request, res: Response, next) => {
   const { collection } = req.params;
   if (!isSecurityCollection(collection)) {
-    return res.status(404).json({ success: false, error: 'Unknown security collection' });
+    return next();
   }
   const items = Array.isArray(req.body) ? req.body : req.body?.items;
   if (!Array.isArray(items)) {
@@ -751,10 +826,10 @@ app.put('/api/security/:collection', (req: Request, res: Response) => {
   return res.json({ success: true, collection, items });
 });
 
-app.patch('/api/security/:collection/:id', (req: Request, res: Response) => {
+app.patch('/api/security/:collection/:id', (req: Request, res: Response, next) => {
   const { collection, id } = req.params;
   if (!isSecurityCollection(collection)) {
-    return res.status(404).json({ success: false, error: 'Unknown security collection' });
+    return next();
   }
   const items = securityState[collection] as any[];
   const index = items.findIndex((item) => String(item.id) === id);
@@ -764,10 +839,10 @@ app.patch('/api/security/:collection/:id', (req: Request, res: Response) => {
   return res.json({ success: true, collection, item: items[index] });
 });
 
-app.delete('/api/security/:collection/:id', (req: Request, res: Response) => {
+app.delete('/api/security/:collection/:id', (req: Request, res: Response, next) => {
   const { collection, id } = req.params;
   if (!isSecurityCollection(collection)) {
-    return res.status(404).json({ success: false, error: 'Unknown security collection' });
+    return next();
   }
   const items = securityState[collection] as any[];
   const index = items.findIndex((item) => String(item.id) === id);
@@ -920,21 +995,18 @@ app.post('/api/audit', (req: Request, res: Response) => {
 });
 
 // 5. White-Label Settings REST Endpoint
-let whiteLabelConfig = {
-  companyName: 'SkyGuard Enterprise',
-  customDomain: 'security.myenterprise.com',
-  primaryColor: '#2563eb',
-  secondaryColor: '#059669',
-  updatedAt: new Date().toISOString(),
-};
-
 app.get('/api/whitelabel', (req: Request, res: Response) => {
-  res.json({ success: true, config: whiteLabelConfig });
+  res.json({ success: true, config: securityState.whiteLabelConfig });
 });
 
 app.put('/api/whitelabel', (req: Request, res: Response) => {
-  whiteLabelConfig = { ...whiteLabelConfig, ...req.body, updatedAt: new Date().toISOString() };
-  res.json({ success: true, config: whiteLabelConfig });
+  securityState.whiteLabelConfig = {
+    ...(securityState.whiteLabelConfig || {}),
+    ...(req.body || {}),
+    updatedAt: new Date().toISOString(),
+  };
+  persistSecurityState();
+  res.json({ success: true, config: securityState.whiteLabelConfig });
 });
 
 // ==========================================
@@ -1412,16 +1484,6 @@ app.post('/api/automation/webhook/test', async (req: Request, res: Response) => 
 // ==========================================
 // 9. PLATFORM MONITORING & ALERT THRESHOLDS
 // ==========================================
-let platformAlertThresholds = {
-  maxApiLatencyMs: 150,
-  maxErrorRatePercent: 0.5,
-  minThroughputRps: 1000,
-  maxThreatVelocityPerMin: 50,
-  enableAutoQuarantine: true,
-  notifySlackOnThresholdBreach: true,
-  notifyPagerDutyCritical: true,
-};
-
 app.get('/api/monitoring/status', (req: Request, res: Response) => {
   res.json({
     success: true,
@@ -1442,16 +1504,17 @@ app.get('/api/monitoring/status', (req: Request, res: Response) => {
       averageLatencyMs: 2.1,
       wafInterceptions24h: securityState.wafRules.reduce((acc, r) => acc + (r.matchedLast24h || 0), 0),
     },
-    thresholds: platformAlertThresholds,
+    thresholds: securityState.monitoringThresholds,
   });
 });
 
 app.put('/api/monitoring/thresholds', (req: Request, res: Response) => {
-  platformAlertThresholds = { ...platformAlertThresholds, ...req.body };
+  securityState.monitoringThresholds = { ...securityState.monitoringThresholds, ...(req.body || {}) };
+  persistSecurityState();
   res.json({
     success: true,
     message: 'Alert thresholds updated successfully.',
-    thresholds: platformAlertThresholds,
+    thresholds: securityState.monitoringThresholds,
   });
 });
 
@@ -1865,7 +1928,7 @@ app.get('/api/vault/items/:id/download', (req: Request, res: Response) => {
 });
 
 // POST /api/vault/upload
-app.post('/api/vault/upload', (req: Request, res: Response) => {
+app.post('/api/vault/upload', async (req: Request, res: Response) => {
   const {
     title,
     type = 'document',
@@ -1890,7 +1953,23 @@ app.post('/api/vault/upload', (req: Request, res: Response) => {
     fileBuffer = Buffer.from(String(content || title), 'utf8');
   }
 
-  const rawText = extractReadableText(String(content || ''), fileBuffer) || String(title || fileName || '');
+  const resolvedFileName =
+    fileName || `${String(title || 'secured_payload').replace(/[^a-zA-Z0-9._-]/g, '_')}.${type === 'email' ? 'eml' : 'txt'}`;
+  const resolvedMime = mimeType || (type === 'email' ? 'message/rfc822' : 'text/plain');
+
+  let rawText = String(content || '').trim();
+  let parser = rawText ? 'utf8-text' : 'vault-enclave';
+  let warnings: string[] = [];
+
+  if (!rawText || /\.(pdf|docx|xlsx|zip|png|jpe?g|webp)$/i.test(resolvedFileName)) {
+    const deep = await extractDeepDocumentText(fileBuffer, resolvedFileName, resolvedMime, getServerGeminiClient());
+    rawText = deep.text || extractReadableText(String(content || ''), fileBuffer) || String(title || resolvedFileName || '');
+    parser = deep.parser;
+    warnings = deep.warnings;
+  } else {
+    rawText = extractReadableText(rawText, fileBuffer) || rawText;
+  }
+
   const sha256Hash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
 
   const itemId = `vault_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
@@ -1911,10 +1990,10 @@ app.post('/api/vault/upload', (req: Request, res: Response) => {
     workspaceId,
     title: title || fileName || 'Uploaded Sensitive Payload',
     type,
-    fileName: fileName || `${String(title || 'secured_payload').replace(/[^a-zA-Z0-9._-]/g, '_')}.${type === 'email' ? 'eml' : 'txt'}`,
+    fileName: resolvedFileName,
     fileSize: resolvedSize,
     byteSize: fileBuffer.length,
-    mimeType: mimeType || (type === 'email' ? 'message/rfc822' : 'text/plain'),
+    mimeType: resolvedMime,
     storedFilePath: diskFilePath,
     contentSnippet: rawText.length > 140 ? rawText.substring(0, 140) + '...' : rawText,
     rawContent: rawText.slice(0, 100_000),
@@ -1927,6 +2006,10 @@ app.post('/api/vault/upload', (req: Request, res: Response) => {
     uploadedAt: new Date().toISOString(),
     lastScannedAt: new Date().toISOString(),
     uploadedBy,
+    parser,
+    charactersExtracted: rawText.length,
+    warnings,
+    analysisSummary: `Saved permanently to enclave disk (${resolvedSize}, parser: ${parser}, ${rawText.length} chars extracted).`,
   };
 
   // Run full security inspection & digest across Alerts, Findings, Events, Assets & Dashboard
@@ -3014,6 +3097,227 @@ function getServerGeminiClient(): GoogleGenAI | null {
   });
 }
 
+function formatGeminiErrorMessage(err: any): string {
+  const raw = String(err?.message || err || 'Upstream AI service error');
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.error?.message) {
+      return `${parsed.error.message}${parsed.error.status ? ` (${parsed.error.status})` : ''}`;
+    }
+  } catch {
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      try {
+        const inner = JSON.parse(jsonMatch[0]);
+        if (inner?.error?.message) {
+          return `${inner.error.message}${inner.error.status ? ` (${inner.error.status})` : ''}`;
+        }
+      } catch {
+        // ignore nested parse error
+      }
+    }
+  }
+  return raw;
+}
+
+async function generateTextWithGeminiRetry(
+  ai: GoogleGenAI,
+  contents: any,
+  systemInstruction?: string
+): Promise<{ text: string; modelUsed: string }> {
+  const attempts: Array<{ model: string; delayMs: number }> = [
+    { model: 'gemini-4-hydrogen', delayMs: 0 },
+    { model: 'gemini-4-hydrogen', delayMs: 500 },
+    { model: 'gemini-4-hydrogen', delayMs: 1200 },
+    { model: 'gemini-3.1-flash-lite', delayMs: 400 },
+  ];
+
+  let lastError: any = null;
+  for (const attempt of attempts) {
+    if (attempt.delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, attempt.delayMs));
+    }
+    try {
+      const config: Record<string, any> = {};
+      if (systemInstruction) config.systemInstruction = systemInstruction;
+      if (attempt.model === 'gemini-4-hydrogen') {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      }
+
+      const response = await ai.models.generateContent({
+        model: attempt.model,
+        contents,
+        config: Object.keys(config).length > 0 ? config : undefined,
+      });
+      const text = (response.text || '').trim();
+      if (text) {
+        return { text, modelUsed: attempt.model };
+      }
+      lastError = new Error('Gemini returned an empty text candidate.');
+    } catch (err: any) {
+      lastError = err;
+      const msg = String(err?.message || err || '');
+      const status = Number(err?.status || err?.code || 0);
+      const isTransient =
+        status === 503 ||
+        status === 429 ||
+        /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|temporarily|ECONNRESET|ETIMEDOUT/i.test(msg);
+      if (!isTransient) {
+        throw err;
+      }
+    }
+  }
+  throw lastError || new Error('Gemini AI request failed after retries.');
+}
+
+async function extractDeepDocumentText(
+  buffer: Buffer,
+  filename: string,
+  mimeType: string,
+  ai: GoogleGenAI | null
+): Promise<{ text: string; parser: string; warnings: string[] }> {
+  const ext = path.extname(filename || '').toLowerCase();
+  const warnings: string[] = [];
+
+  try {
+    if (ext === '.pdf' || mimeType === 'application/pdf') {
+      try {
+        const parser = new PDFParse({ data: buffer });
+        const result = await parser.getText();
+        await parser.destroy().catch(() => undefined);
+        const extracted = (result?.text || '').trim();
+        if (extracted) {
+          return { text: extracted, parser: 'pdf-parse', warnings };
+        }
+        warnings.push('PDF contained no selectable text layer; fell back to raw ASCII inspection.');
+      } catch (err: any) {
+        warnings.push(`PDF structural parser note: ${err?.message || 'fallback ASCII extraction used'}`);
+      }
+      return { text: extractReadableText('', buffer), parser: 'pdf-fallback', warnings };
+    }
+
+    if (ext === '.docx') {
+      const result = await mammoth.extractRawText({ buffer });
+      if (result.messages?.length) {
+        warnings.push(...result.messages.slice(0, 3).map((m) => m.message));
+      }
+      return { text: (result.value || '').trim(), parser: 'mammoth-docx', warnings };
+    }
+
+    if (ext === '.xlsx') {
+      const zip = await JSZip.loadAsync(buffer);
+      const chunks: string[] = [];
+      const shared = zip.file('xl/sharedStrings.xml');
+      if (shared) {
+        const xml = await shared.async('string');
+        chunks.push(xml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+      }
+      const sheetFiles = Object.keys(zip.files).filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k));
+      for (const sheetName of sheetFiles.slice(0, 10)) {
+        const sheetXml = await zip.files[sheetName].async('string');
+        chunks.push(`[${sheetName}] ${sheetXml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}`);
+      }
+      return { text: chunks.join('\n').trim() || extractReadableText('', buffer), parser: 'jszip-xlsx', warnings };
+    }
+
+    if (ext === '.zip') {
+      const zip = await JSZip.loadAsync(buffer);
+      const entries = Object.values(zip.files);
+      const lines: string[] = [`ZIP Archive Manifest (${entries.length} entries):`];
+      for (const entry of entries.slice(0, 40)) {
+        if (entry.dir) continue;
+        lines.push(`- ${entry.name}`);
+        if (/\.(txt|csv|json|xml|md|env|eml|js|ts|tsx|py|sql)$/i.test(entry.name)) {
+          const innerText = await entry.async('string');
+          lines.push(innerText.slice(0, 1500));
+        }
+      }
+      return { text: lines.join('\n'), parser: 'jszip-archive', warnings };
+    }
+
+    if (['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
+      if (ai) {
+        try {
+          const ocrMime =
+            ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+          const aiRes = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: 'Extract any visible text, document fields, URLs, credentials, or suspicious phishing cues from this image concisely.',
+                  },
+                  {
+                    inlineData: {
+                      mimeType: ocrMime,
+                      data: buffer.toString('base64'),
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+          if (aiRes.text?.trim()) {
+            return { text: aiRes.text.trim(), parser: 'gemini-vision-ocr', warnings };
+          }
+        } catch (visionErr: any) {
+          warnings.push(`Image vision extraction error: ${visionErr?.message || 'unavailable'}`);
+        }
+      } else {
+        warnings.push('Image stored; configure GEMINI_API_KEY for server-side vision OCR text extraction.');
+      }
+      return {
+        text: `Image artifact (${ext}, ${buffer.length} bytes)`,
+        parser: 'image-binary-metadata',
+        warnings,
+      };
+    }
+
+    return {
+      text: extractReadableText('', buffer),
+      parser: 'utf8-text',
+      warnings,
+    };
+  } catch (err: any) {
+    warnings.push(`Document parser warning: ${err?.message || 'Fell back to raw buffer scan'}`);
+    return { text: extractReadableText('', buffer), parser: 'raw-fallback', warnings };
+  }
+}
+
+async function checkVirusTotalHash(sha256: string) {
+  const apiKey = (process.env.VIRUSTOTAL_API_KEY || '').trim();
+  if (!apiKey) {
+    return { configured: false, provider: 'Local SHA-256 + Enclave DLP', status: 'NOT_CONFIGURED' };
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    const res = await fetch(`https://www.virustotal.com/api/v3/files/${encodeURIComponent(sha256)}`, {
+      headers: { 'x-apikey': apiKey },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (res.status === 404) {
+      return { configured: true, provider: 'VirusTotal', status: 'UNKNOWN_HASH' };
+    }
+    if (!res.ok) {
+      return { configured: true, provider: 'VirusTotal', status: `HTTP_${res.status}` };
+    }
+    const json = (await res.json()) as any;
+    const stats = json?.data?.attributes?.last_analysis_stats || {};
+    return {
+      configured: true,
+      provider: 'VirusTotal',
+      status: Number(stats.malicious || 0) > 0 ? 'MALICIOUS_DETECTED' : 'CLEAN_REPUTATION',
+      stats,
+    };
+  } catch (err: any) {
+    return { configured: true, provider: 'VirusTotal', status: 'LOOKUP_ERROR', error: err?.message };
+  }
+}
+
 function decodeBase64UrlToUtf8(data?: string): string {
   if (!data) return '';
   try {
@@ -3083,13 +3387,16 @@ app.get('/api/skyguard/health', (_req: Request, res: Response) => {
     geminiConfigured,
     geminiModel: geminiConfigured ? 'gemini-4-hydrogen' : null,
     gmailOAuthConfigured: gmailConfigured,
+    virusTotalConfigured: Boolean((process.env.VIRUSTOTAL_API_KEY || '').trim()),
     counts: {
       findings: securityState.findings.length,
       openFindings,
       vaultItems: securityState.vaultItems.length,
       pipelines: securityState.pipelines.length,
+      pipelineRuns: securityState.pipelineRuns.length,
       scannedEmails: securityState.scannedEmails.length,
       alerts: securityState.alerts.length,
+      auditLogs: securityState.auditLogs.length,
     },
     timestamp: new Date().toISOString(),
   });
@@ -3179,6 +3486,67 @@ app.get('/api/skyguard/security/findings', (_req: Request, res: Response) => {
   });
 });
 
+app.post('/api/skyguard/security/findings', (req: Request, res: Response) => {
+  const { title, severity = 'HIGH', description, source = 'Manual Security Sensor', evidence } = req.body || {};
+  if (!String(title || '').trim() || !String(description || '').trim()) {
+    return res.status(400).json({ success: false, error: 'Finding title and description are required.' });
+  }
+  const normalizedSev = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].includes(String(severity).toUpperCase())
+    ? String(severity).toLowerCase()
+    : 'high';
+  const id = `FIND-SG-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const scoreImpact = normalizedSev === 'critical' ? 9 : normalizedSev === 'high' ? 6 : normalizedSev === 'medium' ? 3 : 1;
+
+  const sourceText = String(source || 'Manual Security Sensor').trim();
+  const inferredCategory: 'WAF & Perimeter' | 'Zero-Trust Auth' | 'Data Protection' | 'Configuration' | 'Network' =
+    /waf|perimeter|phish|email/i.test(sourceText)
+      ? 'WAF & Perimeter'
+      : /auth|iam|identity|oauth|token|mfa/i.test(sourceText)
+      ? 'Zero-Trust Auth'
+      : /data|dlp|secret|pii|vault/i.test(sourceText)
+      ? 'Data Protection'
+      : /net|dns|vpc|port/i.test(sourceText)
+      ? 'Network'
+      : 'Configuration';
+
+  const newFinding = {
+    id,
+    title: String(title).trim(),
+    category: inferredCategory,
+    severity: normalizedSev as 'critical' | 'high' | 'medium' | 'low',
+    scoreImpact,
+    status: 'open' as const,
+    resource: evidence ? String(evidence).slice(0, 120) : `${sourceText} · Enterprise Asset Perimeter`,
+    description: String(description).trim(),
+    remediation: 'Investigate finding evidence, isolate affected resource, and verify remediation.',
+    discoveredAt: 'Just now',
+  };
+
+  securityState.findings.unshift(newFinding);
+  securityState.auditLogs.unshift({
+    id: `audit_sgf_new_${Date.now()}`,
+    workspaceId: 'workspace_123',
+    userId: (req as any).authUser?.email || 'Operator',
+    action: 'SECURITY_FINDING_CREATED',
+    entity: 'security_finding',
+    entityId: id,
+    createdAt: new Date().toISOString(),
+    metadata: { title: newFinding.title, severity: normalizedSev, source: sourceText },
+  });
+  persistSecurityState();
+
+  return res.status(201).json({
+    success: true,
+    id,
+    status: 'open',
+    finding: {
+      ...newFinding,
+      severity: normalizedSev.toUpperCase(),
+      source: sourceText,
+    },
+  });
+});
+
 app.patch('/api/skyguard/security/findings/:id', (req: Request, res: Response) => {
   const { id } = req.params;
   const nextStatus = req.body?.status === 'open' ? 'open' : 'resolved';
@@ -3262,29 +3630,49 @@ app.post('/api/skyguard/assistant/chat', async (req: Request, res: Response) => 
     `Verified SkyGuard State Context: ${JSON.stringify(groundedContext)}`,
   ].join('\n\n');
 
-  const priorTurns = history
+  const rawHistory = history
     .slice(-12)
-    .filter((h: any) => h && typeof h.content === 'string' && h.content.trim().length > 0)
+    .filter((h: any) => {
+      if (!h || typeof h.content !== 'string') return false;
+      const c = h.content.trim();
+      if (!c) return false;
+      if (c === 'The AI service returned no response.' || c.startsWith('AI service error:')) return false;
+      if (c.startsWith('SkyGuard Business Protection Intelligence initialized.')) return false;
+      return true;
+    })
     .map((h: any) => ({
       role: h.role === 'assistant' ? 'model' : 'user',
       parts: [{ text: String(h.content) }],
     }));
 
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: [
-        ...priorTurns,
-        { role: 'user', parts: [{ text: message }] },
-      ],
-      config: {
-        systemInstruction,
-      },
-    });
+  // Ensure Gemini multi-turn conversation always starts cleanly with a 'user' turn
+  while (rawHistory.length > 0 && rawHistory[0].role !== 'user') {
+    rawHistory.shift();
+  }
+  const normalizedContents: Array<{ role: string; parts: Array<{ text: string }> }> = [];
+  for (const turn of [...rawHistory, { role: 'user', parts: [{ text: message }] }]) {
+    const prev = normalizedContents[normalizedContents.length - 1];
+    if (prev && prev.role === turn.role) {
+      prev.parts[0].text = `${prev.parts[0].text}\n\n${turn.parts[0].text}`;
+    } else {
+      normalizedContents.push({ role: turn.role, parts: [{ text: turn.parts[0].text }] });
+    }
+  }
 
-    const replyText = response.text || '';
-    if (!replyText.trim()) {
-      return res.status(502).json({ success: false, error: 'Gemini returned an empty response.' });
+  try {
+    const { text: replyText, modelUsed } = await generateTextWithGeminiRetry(
+      ai,
+      normalizedContents,
+      systemInstruction
+    );
+
+    const nowIso = new Date().toISOString();
+    securityState.assistantMessages.push(
+      { role: 'user', content: message, timestamp: nowIso },
+      { role: 'assistant', content: replyText, timestamp: nowIso }
+    );
+    if (securityState.assistantMessages.length > 100) {
+      securityState.assistantMessages = securityState.assistantMessages.slice(-100);
     }
 
     securityState.auditLogs.unshift({
@@ -3293,16 +3681,17 @@ app.post('/api/skyguard/assistant/chat', async (req: Request, res: Response) => 
       userId: (req as any).authUser?.email || 'Operator',
       action: 'AI_ASSISTANT_QUERY',
       entity: 'gemini_assistant',
-      entityId: 'gemini-4-hydrogen',
-      createdAt: new Date().toISOString(),
-      metadata: { promptLength: message.length, replyLength: replyText.length },
+      entityId: modelUsed,
+      createdAt: nowIso,
+      metadata: { promptLength: message.length, replyLength: replyText.length, model: modelUsed },
     });
     persistSecurityState();
 
     return res.json({
       success: true,
-      model: 'gemini-4-hydrogen',
+      model: modelUsed,
       response: replyText,
+      messages: securityState.assistantMessages,
       contextSummary: {
         openFindings: openFindings.length,
         vaultItems: securityState.vaultItems.length,
@@ -3314,9 +3703,84 @@ app.post('/api/skyguard/assistant/chat', async (req: Request, res: Response) => 
     console.error('[SkyGuard Gemini Assistant Error]:', err);
     return res.status(502).json({
       success: false,
-      error: `Gemini API request failed: ${err?.message || 'Upstream AI service error'}`,
+      error: `Gemini API request failed: ${formatGeminiErrorMessage(err)}`,
     });
   }
+});
+
+app.get('/api/skyguard/assistant/messages', (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    messages: securityState.assistantMessages,
+  });
+});
+
+app.delete('/api/skyguard/assistant/messages', (_req: Request, res: Response) => {
+  securityState.assistantMessages = [
+    {
+      role: 'assistant',
+      content:
+        'SkyGuard Business Protection Intelligence initialized. Ask about open security findings, saved vault documents, email scan results, compliance posture, or saved pipelines.',
+      timestamp: new Date().toISOString(),
+    },
+  ];
+  persistSecurityState();
+  res.json({
+    success: true,
+    messages: securityState.assistantMessages,
+  });
+});
+
+app.get('/api/skyguard/workspace-state', (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    workspaceUiState: securityState.workspaceUiState || {},
+  });
+});
+
+app.put('/api/skyguard/workspace-state', (req: Request, res: Response) => {
+  const incoming = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+  securityState.workspaceUiState = {
+    ...(securityState.workspaceUiState || {}),
+    ...incoming,
+    updatedAt: new Date().toISOString(),
+  };
+  persistSecurityState();
+  res.json({
+    success: true,
+    workspaceUiState: securityState.workspaceUiState,
+  });
+});
+
+app.get('/api/skyguard/files', (_req: Request, res: Response) => {
+  const files = securityState.vaultItems.map((v) => ({
+    id: v.id,
+    filename: v.fileName || v.title,
+    title: v.title,
+    type: v.type,
+    fileSize: v.fileSize,
+    sizeLabel: v.fileSize,
+    sha256Hash: v.sha256Hash,
+    dlpStatus: v.dlpStatus,
+    monitoringStatus: v.monitoringStatus,
+    dlpFindings: v.dlpFindings,
+    findings: v.dlpFindings,
+    summary:
+      v.analysisSummary ||
+      v.contentSnippet ||
+      `Saved permanently in Vault (${v.fileSize || 'stored'}, SHA-256 ${v.sha256Hash?.slice(0, 12)}...).`,
+    parser: v.parser || 'vault-enclave',
+    charactersExtracted: v.charactersExtracted ?? (v.rawContent?.length || 0),
+    aiAnalyzed: Boolean(v.aiAnalyzed),
+    warnings: v.warnings || [],
+    threatIntel: v.threatIntel || { configured: false, provider: 'Local SHA-256 + Enclave DLP', status: 'NOT_CONFIGURED' },
+    duplicate: Boolean(v.duplicate),
+    duplicateOfId: v.duplicateOfId || null,
+    digestSummary: v.digestSummary,
+    uploadedAt: v.uploadedAt,
+    uploadedBy: v.uploadedBy,
+  }));
+  res.json({ success: true, count: files.length, files });
 });
 
 app.post('/api/skyguard/files/analyze', skyguardMulter.array('files', 20), async (req: Request, res: Response) => {
@@ -3334,6 +3798,7 @@ app.post('/api/skyguard/files/analyze', skyguardMulter.array('files', 20), async
   for (const file of uploadedFiles) {
     const fileBuffer = file.buffer;
     const sha256Hash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
+    const existingDuplicate = securityState.vaultItems.find((v) => v.sha256Hash === sha256Hash);
     const itemId = `vault_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const diskFilePath = path.join(VAULT_UPLOAD_DIR, `${itemId}.bin`);
     fs.writeFileSync(diskFilePath, fileBuffer);
@@ -3348,7 +3813,14 @@ app.post('/api/skyguard/files/analyze', skyguardMulter.array('files', 20), async
         ? 'financial'
         : 'document';
 
-    const extracted = extractReadableText('', fileBuffer) || file.originalname;
+    const { text: deepExtracted, parser, warnings } = await extractDeepDocumentText(
+      fileBuffer,
+      file.originalname,
+      file.mimetype || 'application/octet-stream',
+      ai
+    );
+    const extracted = deepExtracted || file.originalname;
+    const threatIntel = await checkVirusTotalHash(sha256Hash);
 
     const newItem: VaultRecord = {
       id: itemId,
@@ -3369,9 +3841,9 @@ app.post('/api/skyguard/files/analyze', skyguardMulter.array('files', 20), async
       monitoringStatus: 'ACTIVE_MONITORING',
       monitoredChannels: [
         'File Intelligence Engine',
+        `Parser: ${parser}`,
         'Perimeter DLP Outbound Guardian',
         'Tamper-Evident Merkle Logger',
-        'Continuous SIEM Threat Ingestion',
       ],
       uploadedAt: new Date().toISOString(),
       lastScannedAt: new Date().toISOString(),
@@ -3379,47 +3851,65 @@ app.post('/api/skyguard/files/analyze', skyguardMulter.array('files', 20), async
     };
 
     const digestSummary = digestVaultItemIntoScreens(newItem, false);
+    if (threatIntel.status === 'MALICIOUS_DETECTED') {
+      newItem.monitoringStatus = 'QUARANTINED';
+      newItem.dlpFindings.unshift('External Threat Intel (VirusTotal) flagged hash as malicious');
+    }
     securityState.vaultItems.unshift(newItem);
 
     let aiSummary: string | null = null;
-    if (ai && extracted && !extracted.startsWith('Binary artifact stored')) {
+    if (ai && extracted && !extracted.startsWith('Image artifact (')) {
       try {
-        const aiRes = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: `Provide a concise 2-sentence security & business summary for uploaded file "${file.originalname}" (DLP status: ${newItem.dlpStatus}). Content excerpt:\n${extracted.slice(0, 4000)}`,
-                },
-              ],
-            },
-          ],
-        });
+        const aiRes = await generateTextWithGeminiRetry(ai, [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Provide a concise 2-sentence security & business summary for uploaded file "${file.originalname}" (parser: ${parser}, DLP status: ${newItem.dlpStatus}). Content excerpt:\n${extracted.slice(0, 4000)}`,
+              },
+            ],
+          },
+        ]);
         aiSummary = aiRes.text || null;
       } catch (aiErr: any) {
         aiSummary = null;
-        console.warn('[SkyGuard File Intelligence Gemini Note]:', aiErr?.message || aiErr);
+        console.warn('[SkyGuard File Intelligence Gemini Note]:', formatGeminiErrorMessage(aiErr));
       }
     }
 
     const summaryText =
       aiSummary ||
-      `Saved permanently to enclave disk (${newItem.fileSize}, SHA-256 ${sha256Hash.slice(0, 12)}...). DLP classified as ${newItem.dlpStatus} (${newItem.monitoringStatus}) and digested across Vault, Alerts, Findings, and Dashboard.`;
+      `Saved permanently to enclave disk (${newItem.fileSize}, parser: ${parser}, ${extracted.length} chars extracted, SHA-256 ${sha256Hash.slice(0, 12)}...). DLP: ${newItem.dlpStatus} (${newItem.monitoringStatus}).`;
+
+    newItem.parser = parser;
+    newItem.charactersExtracted = extracted.length;
+    newItem.analysisSummary = summaryText;
+    newItem.aiAnalyzed = Boolean(aiSummary);
+    newItem.warnings = warnings;
+    newItem.threatIntel = threatIntel;
+    newItem.duplicate = Boolean(existingDuplicate);
+    newItem.duplicateOfId = existingDuplicate?.id || null;
 
     results.push({
       id: newItem.id,
       filename: file.originalname,
+      parser,
+      charactersExtracted: extracted.length,
+      duplicate: Boolean(existingDuplicate),
+      duplicateOfId: existingDuplicate?.id || null,
       sizeBytes: fileBuffer.length,
       sizeLabel: newItem.fileSize,
       sha256Hash,
       dlpStatus: newItem.dlpStatus,
       monitoringStatus: newItem.monitoringStatus,
+      threatIntel,
+      warnings,
       summary: summaryText,
       aiAnalyzed: Boolean(aiSummary),
       findings: newItem.dlpFindings,
       digestSummary,
+      uploadedAt: newItem.uploadedAt,
+      uploadedBy: newItem.uploadedBy,
     });
   }
 
@@ -3738,7 +4228,7 @@ app.post('/api/skyguard/application/inventory', (req: Request, res: Response) =>
   });
   persistSecurityState();
 
-  return res.json({
+  const inventoryReportPayload = {
     success: true,
     scannedAt: new Date().toISOString(),
     componentCount: srcFiles.length + routeMatches.length,
@@ -3754,6 +4244,18 @@ app.post('/api/skyguard/application/inventory', (req: Request, res: Response) =>
     dependencies,
     files: srcFiles.slice(0, 60),
     verificationMatrix,
+  };
+
+  securityState.inventoryReport = inventoryReportPayload;
+  persistSecurityState();
+
+  return res.json(inventoryReportPayload);
+});
+
+app.get('/api/skyguard/application/inventory', (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    report: securityState.inventoryReport || null,
   });
 });
 
@@ -3821,6 +4323,433 @@ app.delete('/api/skyguard/pipelines/:id', (req: Request, res: Response) => {
   const [removed] = securityState.pipelines.splice(idx, 1);
   persistSecurityState();
   return res.json({ success: true, removedId: removed.id, pipelines: securityState.pipelines });
+});
+
+async function runPipelineStagesFromIndex(
+  pipeline: SkyGuardPipelineRecord,
+  run: PipelineRunRecord,
+  startIndex: number,
+  operator: string,
+  humanApprovedGate: boolean
+): Promise<PipelineRunRecord> {
+  const ai = getServerGeminiClient();
+  const enabledNodes = pipeline.nodes.filter((n) => n.enabled);
+
+  for (let i = startIndex; i < enabledNodes.length; i++) {
+    const node = enabledNodes[i];
+    const now = new Date().toISOString();
+
+    switch (node.type) {
+      case 'trigger': {
+        run.results.push({
+          nodeId: node.id,
+          nodeName: node.name,
+          type: node.type,
+          status: 'TRIGGER_ACCEPTED',
+          summary: `Triggered by ${operator} with ${pipeline.nodes.length} defined stage(s).`,
+          executedAt: now,
+        });
+        break;
+      }
+      case 'security': {
+        const testKey = crypto.randomBytes(32);
+        const testIv = crypto.randomBytes(12);
+        const c = crypto.createCipheriv('aes-256-gcm', testKey, testIv);
+        const ct = Buffer.concat([c.update('skyguard-pipeline-check', 'utf8'), c.final()]);
+        const tag = c.getAuthTag();
+        const d = crypto.createDecipheriv('aes-256-gcm', testKey, testIv);
+        d.setAuthTag(tag);
+        const dec = Buffer.concat([d.update(ct), d.final()]).toString('utf8');
+
+        const openCrit = securityState.findings.filter(
+          (f) => f.status !== 'resolved' && (f.severity === 'critical' || f.severity === 'high')
+        ).length;
+        const quarantinedFiles = securityState.vaultItems.filter(
+          (v) => v.monitoringStatus === 'QUARANTINED'
+        ).length;
+
+        run.results.push({
+          nodeId: node.id,
+          nodeName: node.name,
+          type: node.type,
+          status: openCrit > 0 || quarantinedFiles > 0 ? 'SECURITY_FINDINGS_PRESENT' : 'SECURITY_VERIFIED',
+          summary: `AES-256-GCM enclave test ${dec === 'skyguard-pipeline-check' ? 'PASSED' : 'FAILED'}; ${openCrit} open high/critical finding(s), ${quarantinedFiles} quarantined vault item(s).`,
+          executedAt: now,
+          details: { cryptoSelfTest: dec === 'skyguard-pipeline-check', openCrit, quarantinedFiles },
+        });
+        break;
+      }
+      case 'ai': {
+        if (!ai) {
+          run.results.push({
+            nodeId: node.id,
+            nodeName: node.name,
+            type: node.type,
+            status: 'AI_PROVIDER_NOT_CONFIGURED',
+            summary: 'Skipped AI evaluation because server GEMINI_API_KEY is not configured.',
+            executedAt: now,
+          });
+        } else {
+          try {
+            const aiRes = await generateTextWithGeminiRetry(ai, [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: `Briefly summarize operational risk in 2 sentences given: ${securityState.findings.filter((f) => f.status !== 'resolved').length} open findings, ${securityState.vaultItems.length} vault files, ${securityState.alerts.filter((a) => a.status !== 'resolved').length} open alerts.`,
+                  },
+                ],
+              },
+            ]);
+            run.results.push({
+              nodeId: node.id,
+              nodeName: node.name,
+              type: node.type,
+              status: 'AI_ANALYSIS_COMPLETED',
+              summary: aiRes.text || 'Gemini analysis completed.',
+              executedAt: now,
+            });
+          } catch (aiErr: any) {
+            run.results.push({
+              nodeId: node.id,
+              nodeName: node.name,
+              type: node.type,
+              status: 'AI_ERROR',
+              summary: formatGeminiErrorMessage(aiErr),
+              executedAt: now,
+            });
+          }
+        }
+        break;
+      }
+      case 'approval': {
+        if (!humanApprovedGate) {
+          run.status = 'AWAITING_HUMAN_APPROVAL';
+          run.pendingNode = node;
+          run.results.push({
+            nodeId: node.id,
+            nodeName: node.name,
+            type: node.type,
+            status: 'AWAITING_HUMAN_APPROVAL',
+            summary: `Paused at approval gate "${node.name}". Operator review required to resume.`,
+            executedAt: now,
+          });
+          return run;
+        }
+        run.results.push({
+          nodeId: node.id,
+          nodeName: node.name,
+          type: node.type,
+          status: 'HUMAN_APPROVED',
+          summary: `Approval gate "${node.name}" signed by ${operator}.`,
+          executedAt: now,
+        });
+        humanApprovedGate = false;
+        break;
+      }
+      case 'notification': {
+        const eventId = `evt_pipe_${Date.now()}`;
+        securityState.events.unshift({
+          id: eventId,
+          workspaceId: 'workspace_123',
+          type: 'workflow_event',
+          severity: 'info',
+          status: 'resolved',
+          description: `Pipeline "${pipeline.name}" executed notification stage "${node.name}".`,
+          origin: operator,
+          module: 'Pipeline Executor',
+          correlationId: run.id,
+          createdAt: now,
+        });
+        run.results.push({
+          nodeId: node.id,
+          nodeName: node.name,
+          type: node.type,
+          status: 'NOTIFICATION_RECORDED',
+          summary: `Recorded operational telemetry event ${eventId}.`,
+          executedAt: now,
+          details: { eventId },
+        });
+        break;
+      }
+      default: {
+        const merkle = crypto
+          .createHash('sha256')
+          .update(
+            `${pipeline.id}:${node.id}:${securityState.vaultItems.length}:${securityState.auditLogs.length}:${now}`
+          )
+          .digest('hex');
+        run.results.push({
+          nodeId: node.id,
+          nodeName: node.name,
+          type: node.type,
+          status: 'PROCESSED',
+          summary: `Completed stage "${node.name}" (Merkle digest ${merkle.slice(0, 16)}...).`,
+          executedAt: now,
+          details: { merkleDigest: merkle },
+        });
+        break;
+      }
+    }
+  }
+
+  run.status = 'COMPLETED';
+  run.pendingNode = null;
+  run.finishedAt = new Date().toISOString();
+  return run;
+}
+
+app.get('/api/skyguard/pipelines/runs', (req: Request, res: Response) => {
+  const pipelineId = typeof req.query?.pipelineId === 'string' ? req.query.pipelineId : '';
+  const runs = pipelineId
+    ? securityState.pipelineRuns.filter((r) => r.pipelineId === pipelineId)
+    : securityState.pipelineRuns;
+  res.json({ success: true, count: runs.length, runs: runs.slice(0, 50) });
+});
+
+app.post('/api/skyguard/pipelines/:id/execute', async (req: Request, res: Response) => {
+  const { id } = req.params;
+  if (req.body?.approved !== true) {
+    return res.status(400).json({
+      success: false,
+      error: 'Explicit pipeline execution approval is required (send { "approved": true }).',
+    });
+  }
+
+  const pipeline = securityState.pipelines.find((p) => p.id === id);
+  if (!pipeline) {
+    return res.status(404).json({ success: false, error: 'Pipeline not found.' });
+  }
+
+  const operator = (req as any).authUser?.email || 'Operator';
+  const run: PipelineRunRecord = {
+    id: `run_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    pipelineId: pipeline.id,
+    pipelineName: pipeline.name,
+    status: 'RUNNING',
+    approved: true,
+    initiatedBy: operator,
+    startedAt: new Date().toISOString(),
+    results: [],
+    pendingNode: null,
+  };
+
+  await runPipelineStagesFromIndex(pipeline, run, 0, operator, false);
+  securityState.pipelineRuns.unshift(run);
+  securityState.auditLogs.unshift({
+    id: `audit_run_${Date.now()}`,
+    workspaceId: 'workspace_123',
+    userId: operator,
+    action: 'PIPELINE_EXECUTED',
+    entity: 'pipeline_run',
+    entityId: run.id,
+    createdAt: new Date().toISOString(),
+    metadata: { pipelineId: pipeline.id, status: run.status, stagesExecuted: run.results.length },
+  });
+  persistSecurityState();
+
+  return res.json({
+    success: true,
+    runId: run.id,
+    status: run.status,
+    run,
+    runs: securityState.pipelineRuns.slice(0, 50),
+  });
+});
+
+app.post('/api/skyguard/pipelines/runs/:runId/approve', async (req: Request, res: Response) => {
+  const { runId } = req.params;
+  const run = securityState.pipelineRuns.find((r) => r.id === runId);
+  if (!run) {
+    return res.status(404).json({ success: false, error: 'Pipeline run not found.' });
+  }
+  if (run.status !== 'AWAITING_HUMAN_APPROVAL' || !run.pendingNode) {
+    return res.status(400).json({ success: false, error: 'Run is not waiting for human approval.' });
+  }
+
+  const pipeline = securityState.pipelines.find((p) => p.id === run.pipelineId);
+  if (!pipeline) {
+    return res.status(404).json({ success: false, error: 'Associated pipeline definition no longer exists.' });
+  }
+
+  const enabledNodes = pipeline.nodes.filter((n) => n.enabled);
+  const pendingIdx = enabledNodes.findIndex((n) => n.id === run.pendingNode?.id);
+  const resumeIdx = pendingIdx >= 0 ? pendingIdx : enabledNodes.length;
+  const operator = (req as any).authUser?.email || 'Operator';
+
+  // Replace trailing awaiting marker on resume
+  if (run.results.length && run.results[run.results.length - 1].status === 'AWAITING_HUMAN_APPROVAL') {
+    run.results.pop();
+  }
+  run.humanApprovedBy = operator;
+  run.status = 'RUNNING';
+
+  await runPipelineStagesFromIndex(pipeline, run, resumeIdx, operator, true);
+
+  securityState.auditLogs.unshift({
+    id: `audit_runapp_${Date.now()}`,
+    workspaceId: 'workspace_123',
+    userId: operator,
+    action: 'PIPELINE_HUMAN_GATE_APPROVED',
+    entity: 'pipeline_run',
+    entityId: run.id,
+    createdAt: new Date().toISOString(),
+    metadata: { pipelineId: run.pipelineId, status: run.status },
+  });
+  persistSecurityState();
+
+  return res.json({
+    success: true,
+    run,
+    runs: securityState.pipelineRuns.slice(0, 50),
+  });
+});
+
+app.post('/api/skyguard/pipelines/runs/:runId/rollback', (req: Request, res: Response) => {
+  const { runId } = req.params;
+  const run = securityState.pipelineRuns.find((r) => r.id === runId);
+  if (!run) {
+    return res.status(404).json({ success: false, error: 'Pipeline run not found.' });
+  }
+  const operator = (req as any).authUser?.email || 'Operator';
+  run.status = 'ROLLED_BACK';
+  run.pendingNode = null;
+  run.finishedAt = new Date().toISOString();
+  run.results.push({
+    nodeId: 'rollback_gate',
+    nodeName: 'Operator Rollback',
+    type: 'rollback',
+    status: 'ROLLED_BACK',
+    summary: `Run rolled back by ${operator}.`,
+    executedAt: run.finishedAt,
+  });
+
+  securityState.auditLogs.unshift({
+    id: `audit_rollback_${Date.now()}`,
+    workspaceId: 'workspace_123',
+    userId: operator,
+    action: 'PIPELINE_RUN_ROLLED_BACK',
+    entity: 'pipeline_run',
+    entityId: run.id,
+    createdAt: run.finishedAt,
+    metadata: { pipelineId: run.pipelineId },
+  });
+  persistSecurityState();
+
+  return res.json({
+    success: true,
+    run,
+    runs: securityState.pipelineRuns.slice(0, 50),
+  });
+});
+
+app.get('/api/skyguard/audit', (req: Request, res: Response) => {
+  const query = typeof req.query?.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const logs = query
+    ? securityState.auditLogs.filter(
+        (l) =>
+          l.action.toLowerCase().includes(query) ||
+          l.userId.toLowerCase().includes(query) ||
+          l.entity.toLowerCase().includes(query) ||
+          l.entityId.toLowerCase().includes(query)
+      )
+    : securityState.auditLogs;
+
+  res.json({
+    success: true,
+    count: logs.length,
+    logs: logs.slice(0, 200),
+  });
+});
+
+app.get('/api/skyguard/knowledge/search', (req: Request, res: Response) => {
+  const rawQuery = typeof req.query?.q === 'string' ? req.query.q.trim() : '';
+  const terms = rawQuery
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
+
+  const vaultMatches = securityState.vaultItems
+    .map((item) => {
+      const haystack = `${item.title} ${item.fileName || ''} ${item.dlpStatus} ${item.dlpFindings.join(' ')} ${item.rawContent || item.contentSnippet}`.toLowerCase();
+      const score = terms.length === 0 ? 1 : terms.reduce((acc, term) => acc + (haystack.includes(term) ? 1 : 0), 0);
+      return { item, score };
+    })
+    .filter(({ score }) => (terms.length === 0 ? true : score > 0))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 20)
+    .map(({ item, score }) => ({
+      id: item.id,
+      kind: 'vault_document',
+      title: item.title,
+      filename: item.fileName || item.title,
+      dlpStatus: item.dlpStatus,
+      monitoringStatus: item.monitoringStatus,
+      sha256Hash: item.sha256Hash,
+      snippet: item.contentSnippet,
+      score,
+      timestamp: item.uploadedAt,
+    }));
+
+  const emailMatches = securityState.scannedEmails
+    .map((em) => {
+      const haystack = `${em.subject} ${em.from} ${em.dlpStatus} ${em.snippet}`.toLowerCase();
+      const score = terms.length === 0 ? 1 : terms.reduce((acc, term) => acc + (haystack.includes(term) ? 1 : 0), 0);
+      return { em, score };
+    })
+    .filter(({ score }) => (terms.length === 0 ? true : score > 0))
+    .slice(0, 10)
+    .map(({ em, score }) => ({
+      id: em.id,
+      kind: 'scanned_email',
+      title: em.subject,
+      filename: em.from,
+      dlpStatus: em.dlpStatus,
+      monitoringStatus: 'EMAIL_SANDBOX',
+      sha256Hash: em.vaultItemId,
+      snippet: em.snippet,
+      score,
+      timestamp: em.scannedAt,
+    }));
+
+  res.json({
+    success: true,
+    query: rawQuery,
+    count: vaultMatches.length + emailMatches.length,
+    results: [...vaultMatches, ...emailMatches].slice(0, 25),
+  });
+});
+
+app.get('/api/skyguard/events', (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    count: securityState.events.length,
+    events: securityState.events.slice(0, 50),
+  });
+});
+
+app.get('/api/skyguard/backup/export', (_req: Request, res: Response) => {
+  const sanitizedSnapshot = {
+    exportedAt: new Date().toISOString(),
+    version: securityState.version,
+    findings: securityState.findings,
+    alerts: securityState.alerts,
+    complianceFrameworks: securityState.complianceFrameworks,
+    pipelines: securityState.pipelines,
+    pipelineRuns: securityState.pipelineRuns,
+    scannedEmails: securityState.scannedEmails,
+    assistantMessages: securityState.assistantMessages,
+    workspaceUiState: securityState.workspaceUiState,
+    vaultItems: securityState.vaultItems.map(({ storedFilePath: _path, rawContent: _raw, ...meta }) => meta),
+    auditLogs: securityState.auditLogs.slice(0, 300),
+  };
+  res.setHeader('Content-Disposition', 'attachment; filename="skyguard-recovery-snapshot.json"');
+  return res.json(sanitizedSnapshot);
+});
+
+// Explicit JSON 404 for unmatched /api/* routes before SPA catch-all
+app.use('/api', (_req: Request, res: Response) => {
+  return res.status(404).json({ success: false, error: 'API route not found' });
 });
 
 // ==========================================

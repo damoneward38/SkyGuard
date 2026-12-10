@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { 
   Building2, 
@@ -30,39 +30,60 @@ import { SecurityApiKey } from '../types';
 import { DEFAULT_WHITE_LABEL_SETTINGS } from './WhiteLabel';
 import { skyguardApi } from '../services/skyguardApi';
 
+const DEFAULT_API_KEYS: SecurityApiKey[] = [
+  {
+    id: 'key_prod_9912a',
+    name: 'Kubernetes SIEM Telemetry Ingestion',
+    prefix: 'sk_live_k8s',
+    maskedKey: 'sk_live_k8s_••••••••••••••••••••••••••••381a',
+    role: 'ingestion_only',
+    createdAt: '2026-02-10',
+    expiresAt: '2027-02-10',
+    lastUsed: '3 mins ago',
+    status: 'active',
+  },
+  {
+    id: 'key_prod_8820c',
+    name: 'CI/CD Automated Vulnerability Scanner',
+    prefix: 'sk_live_cicd',
+    maskedKey: 'sk_live_cicd_••••••••••••••••••••••••••••994f',
+    role: 'admin',
+    createdAt: '2026-01-20',
+    expiresAt: '2026-12-31',
+    lastUsed: '1 hour ago',
+    status: 'active',
+  },
+];
+
+function readPlatformDraft(): {
+  activeTab?: 'billing' | 'whitelabel' | 'branding' | 'apikeys' | 'audit';
+  apiKeys?: SecurityApiKey[];
+  auditSearch?: string;
+} {
+  try {
+    const raw = localStorage.getItem('skyguard_platform_center');
+    if (raw) return JSON.parse(raw);
+  } catch {
+    // ignore storage errors
+  }
+  return {};
+}
+
 export default function PlatformCenter() {
   const { activeWorkspace, auditLogs, logAuditEvent } = useWorkspace();
   const { user } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<'billing' | 'whitelabel' | 'branding' | 'apikeys' | 'audit'>('billing');
+  const initialDraft = readPlatformDraft();
+  const [activeTab, setActiveTabState] = useState<'billing' | 'whitelabel' | 'branding' | 'apikeys' | 'audit'>(
+    initialDraft.activeTab || 'billing'
+  );
   const [notification, setNotification] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // API Keys state
-  const [apiKeys, setApiKeys] = useState<SecurityApiKey[]>([
-    {
-      id: 'key_prod_9912a',
-      name: 'Kubernetes SIEM Telemetry Ingestion',
-      prefix: 'sk_live_k8s',
-      maskedKey: 'sk_live_k8s_••••••••••••••••••••••••••••381a',
-      role: 'ingestion_only',
-      createdAt: '2026-02-10',
-      expiresAt: '2027-02-10',
-      lastUsed: '3 mins ago',
-      status: 'active',
-    },
-    {
-      id: 'key_prod_8820c',
-      name: 'CI/CD Automated Vulnerability Scanner',
-      prefix: 'sk_live_cicd',
-      maskedKey: 'sk_live_cicd_••••••••••••••••••••••••••••994f',
-      role: 'admin',
-      createdAt: '2026-01-20',
-      expiresAt: '2026-12-31',
-      lastUsed: '1 hour ago',
-      status: 'active',
-    },
-  ]);
+  const [apiKeys, setApiKeys] = useState<SecurityApiKey[]>(
+    Array.isArray(initialDraft.apiKeys) && initialDraft.apiKeys.length > 0 ? initialDraft.apiKeys : DEFAULT_API_KEYS
+  );
 
   const [showCreateKeyModal, setShowCreateKeyModal] = useState(false);
   const [newKeyName, setNewKeyName] = useState('');
@@ -70,8 +91,60 @@ export default function PlatformCenter() {
   const [generatedKeyResult, setGeneratedKeyResult] = useState<string | null>(null);
 
   // Audit search
-  const [auditSearch, setAuditSearch] = useState('');
+  const [auditSearch, setAuditSearchState] = useState<string>(initialDraft.auditSearch || '');
   const [selectedAuditLog, setSelectedAuditLog] = useState<any | null>(null);
+
+  const persistPlatformState = (
+    nextTab: 'billing' | 'whitelabel' | 'branding' | 'apikeys' | 'audit',
+    nextKeys: SecurityApiKey[],
+    nextSearch: string,
+    syncServer = true
+  ) => {
+    const payload = { activeTab: nextTab, apiKeys: nextKeys, auditSearch: nextSearch };
+    try {
+      localStorage.setItem('skyguard_platform_center', JSON.stringify(payload));
+    } catch {
+      // ignore storage errors
+    }
+    if (syncServer) {
+      skyguardApi.saveWorkspaceUiState({ platformState: payload }).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    let mounted = true;
+    skyguardApi
+      .getWorkspaceUiState()
+      .then((res) => {
+        if (!mounted) return;
+        const saved = res?.workspaceUiState?.platformState;
+        if (saved && typeof saved === 'object') {
+          if (saved.activeTab) setActiveTabState(saved.activeTab);
+          if (Array.isArray(saved.apiKeys) && saved.apiKeys.length > 0) setApiKeys(saved.apiKeys);
+          if (typeof saved.auditSearch === 'string') setAuditSearchState(saved.auditSearch);
+          persistPlatformState(
+            saved.activeTab || activeTab,
+            Array.isArray(saved.apiKeys) && saved.apiKeys.length > 0 ? saved.apiKeys : apiKeys,
+            typeof saved.auditSearch === 'string' ? saved.auditSearch : auditSearch,
+            false
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const setActiveTab = (nextTab: 'billing' | 'whitelabel' | 'branding' | 'apikeys' | 'audit') => {
+    setActiveTabState(nextTab);
+    persistPlatformState(nextTab, apiKeys, auditSearch);
+  };
+
+  const setAuditSearch = (nextSearch: string) => {
+    setAuditSearchState(nextSearch);
+    persistPlatformState(activeTab, apiKeys, nextSearch);
+  };
 
   const notify = (msg: string) => {
     setNotification(msg);
@@ -94,7 +167,11 @@ export default function PlatformCenter() {
         role: newKeyRole,
       });
 
-      setApiKeys((prev) => [result.key, ...prev]);
+      setApiKeys((prev) => {
+        const next = [result.key, ...prev];
+        persistPlatformState(activeTab, next, auditSearch);
+        return next;
+      });
       setGeneratedKeyResult(result.rawSecret);
       setNewKeyName('');
 
@@ -112,7 +189,11 @@ export default function PlatformCenter() {
   const handleRevokeKey = async (keyId: string) => {
     try {
       await skyguardApi.revokeApiKey(keyId);
-      setApiKeys((prev) => prev.map((k) => (k.id === keyId ? { ...k, status: 'revoked' as const } : k)));
+      setApiKeys((prev) => {
+        const next = prev.map((k) => (k.id === keyId ? { ...k, status: 'revoked' as const } : k));
+        persistPlatformState(activeTab, next, auditSearch);
+        return next;
+      });
       logAuditEvent({
         action: 'API_KEY_REVOKED',
         entity: 'api_key',

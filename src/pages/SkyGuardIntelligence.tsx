@@ -28,8 +28,11 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   X,
+  Search,
+  Play,
+  RotateCcw,
 } from 'lucide-react';
-import { getAuthToken } from '../services/skyguardApi';
+import { getAuthToken, skyguardApi } from '../services/skyguardApi';
 import { useSecurityData } from '../features/security/SecurityDataContext';
 import {
   initGmailAuth,
@@ -38,6 +41,39 @@ import {
   getConnectedGoogleUser,
   disconnectGmail,
 } from '../services/googleWorkspaceAuth';
+
+const VALID_PAGES = new Set<string>([
+  'command',
+  'assistant',
+  'email',
+  'threats',
+  'files',
+  'intelligence',
+  'pipelines',
+  'business',
+  'monitoring',
+  'reports',
+  'integrations',
+  'settings',
+]);
+
+function readDraft<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(`skyguard_intel_${key}`);
+    if (raw !== null) return JSON.parse(raw) as T;
+  } catch {
+    // ignore storage parse failure
+  }
+  return fallback;
+}
+
+function writeDraft(key: string, value: any): void {
+  try {
+    localStorage.setItem(`skyguard_intel_${key}`, JSON.stringify(value));
+  } catch {
+    // ignore storage quota failure
+  }
+}
 
 type Page =
   | 'command'
@@ -115,6 +151,79 @@ interface InventoryReport {
   }>;
 }
 
+interface PipelineRunStepResult {
+  nodeId: string;
+  nodeName: string;
+  type: string;
+  status: string;
+  summary: string;
+  executedAt: string;
+  details?: Record<string, any>;
+}
+
+interface PipelineRunRecord {
+  id: string;
+  pipelineId: string;
+  pipelineName: string;
+  status: 'RUNNING' | 'AWAITING_HUMAN_APPROVAL' | 'COMPLETED' | 'ROLLED_BACK' | 'FAILED';
+  approved: boolean;
+  initiatedBy: string;
+  humanApprovedBy?: string;
+  startedAt: string;
+  finishedAt?: string;
+  results: PipelineRunStepResult[];
+  pendingNode?: PipelineNode | null;
+}
+
+interface AuditLogRecord {
+  id: string;
+  workspaceId: string;
+  userId: string;
+  action: string;
+  entity: string;
+  entityId: string;
+  createdAt: string;
+  metadata?: Record<string, any>;
+}
+
+interface KnowledgeSearchResult {
+  id: string;
+  kind: 'vault_document' | 'scanned_email';
+  title: string;
+  filename: string;
+  dlpStatus: string;
+  monitoringStatus: string;
+  sha256Hash: string;
+  snippet: string;
+  score: number;
+  timestamp: string;
+}
+
+interface SystemEventRecord {
+  id: string;
+  type: string;
+  severity: string;
+  status: string;
+  description: string;
+  origin: string;
+  module: string;
+  createdAt: string;
+}
+
+interface PersistedFileRecord {
+  id: string;
+  filename: string;
+  title: string;
+  type: string;
+  fileSize: string;
+  sha256Hash: string;
+  dlpStatus: string;
+  monitoringStatus: string;
+  dlpFindings: string[];
+  uploadedAt: string;
+  uploadedBy: string;
+}
+
 const API = '/api/skyguard';
 
 const navigation: { id: Page; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -160,10 +269,10 @@ async function skyguardRequest<T>(path: string, options: RequestInit = {}): Prom
   try {
     parsed = text ? JSON.parse(text) : {};
   } catch {
-    parsed = { error: text };
+    throw new Error(`Unexpected response from server (${response.status})`);
   }
 
-  if (!response.ok) {
+  if (!response.ok || parsed?.success === false) {
     throw new Error(parsed?.error || `Server error ${response.status}`);
   }
   return parsed as T;
@@ -204,44 +313,99 @@ export default function SkyGuardIntelligence() {
   const location = useLocation();
   const { state: securityState, refresh: refreshSecurityData } = useSecurityData();
 
-  const initialPage: Page = location.pathname.includes('/intelligence') ? 'intelligence' : 'command';
-  const [page, setPage] = useState<Page>(initialPage);
-  const [collapsed, setCollapsed] = useState(false);
+  const initialPage: Page = (() => {
+    const params = new URLSearchParams(location.search);
+    const sec = params.get('section') || '';
+    if (VALID_PAGES.has(sec)) return sec as Page;
+    if (location.pathname.includes('/intelligence')) return 'intelligence';
+    const saved = readDraft<string>('active_page', 'command');
+    return VALID_PAGES.has(saved) ? (saved as Page) : 'command';
+  })();
 
-  const [messages, setMessages] = useState<{ role: 'user' | 'assistant'; content: string }[]>([
-    {
-      role: 'assistant',
-      content:
-        'SkyGuard Business Protection Intelligence initialized. Ask about open security findings, saved vault documents, email scan results, compliance posture, or saved pipelines.',
-    },
-  ]);
-  const [prompt, setPrompt] = useState('');
+  const [page, setPageState] = useState<Page>(initialPage);
+  const [collapsed, setCollapsed] = useState<boolean>(() => readDraft('sidebar_collapsed', false));
+
+  const setPage = (nextPage: Page) => {
+    setPageState(nextPage);
+    writeDraft('active_page', nextPage);
+    skyguardRequest('/workspace-state', {
+      method: 'PUT',
+      body: JSON.stringify({ activeSection: nextPage }),
+    }).catch(() => {});
+  };
+
+  const [messages, setMessages] = useState<{ role: 'user' | 'assistant'; content: string }[]>(() => {
+    const cached = readDraft<{ role: 'user' | 'assistant'; content: string }[]>('messages', []);
+    const cleaned = Array.isArray(cached)
+      ? cached.filter((m) => m && typeof m.content === 'string' && m.content.trim() !== 'The AI service returned no response.')
+      : [];
+    if (cleaned.length > 0) return cleaned;
+    return [
+      {
+        role: 'assistant',
+        content:
+          'SkyGuard Business Protection Intelligence initialized. Ask about open security findings, saved vault documents, email scan results, compliance posture, or saved pipelines.',
+      },
+    ];
+  });
+  const [prompt, setPrompt] = useState<string>(() => readDraft('prompt_draft', ''));
   const [busy, setBusy] = useState(false);
 
   const [files, setFiles] = useState<File[]>([]);
-  const [fileResults, setFileResults] = useState<any[]>([]);
+  const [fileResults, setFileResults] = useState<any[]>(() => readDraft('file_results', []));
+  const [confirmDeleteFileId, setConfirmDeleteFileId] = useState<string | null>(null);
   const [findings, setFindings] = useState<Finding[]>([]);
-  const [nodes, setNodes] = useState<PipelineNode[]>([
-    { id: '1', name: 'Incoming Event', type: 'trigger', enabled: true },
-    { id: '2', name: 'AI Analysis', type: 'ai', enabled: true },
-    { id: '3', name: 'Security Inspection', type: 'security', enabled: true },
-    { id: '4', name: 'Human Approval', type: 'approval', enabled: true },
-  ]);
-  const [pipelineName, setPipelineName] = useState('Business Protection Workflow');
+  const [nodes, setNodes] = useState<PipelineNode[]>(() =>
+    readDraft('pipeline_nodes', [
+      { id: '1', name: 'Incoming Event', type: 'trigger', enabled: true },
+      { id: '2', name: 'AI Analysis', type: 'ai', enabled: true },
+      { id: '3', name: 'Security Inspection', type: 'security', enabled: true },
+      { id: '4', name: 'Human Approval', type: 'approval', enabled: true },
+    ])
+  );
+  const [pipelineName, setPipelineName] = useState<string>(() =>
+    readDraft('pipeline_name', 'Business Protection Workflow')
+  );
   const [savedPipelines, setSavedPipelines] = useState<SavedPipeline[]>([]);
 
   const [health, setHealth] = useState<any>(null);
   const [integrations, setIntegrations] = useState<any[]>([]);
   const [scannedEmails, setScannedEmails] = useState<ScannedEmail[]>([]);
-  const [inventoryReport, setInventoryReport] = useState<InventoryReport | null>(null);
+  const [inventoryReport, setInventoryReport] = useState<InventoryReport | null>(() =>
+    readDraft('inventory_report', null)
+  );
 
   const [googleEmail, setGoogleEmail] = useState<string | null>(() => getConnectedGoogleUser()?.email || null);
   const [gmailTokenPresent, setGmailTokenPresent] = useState<boolean>(() => Boolean(getGmailAccessToken()));
   const [gmailSyncSummary, setGmailSyncSummary] = useState<string>('');
 
-  const [manualEmailFrom, setManualEmailFrom] = useState('');
-  const [manualEmailSubject, setManualEmailSubject] = useState('');
-  const [manualEmailBody, setManualEmailBody] = useState('');
+  const [manualEmailFrom, setManualEmailFrom] = useState<string>(() => readDraft('email_from', ''));
+  const [manualEmailSubject, setManualEmailSubject] = useState<string>(() => readDraft('email_subject', ''));
+  const [manualEmailBody, setManualEmailBody] = useState<string>(() => readDraft('email_body', ''));
+
+  const [persistedFiles, setPersistedFiles] = useState<PersistedFileRecord[]>([]);
+  const [pipelineRuns, setPipelineRuns] = useState<PipelineRunRecord[]>([]);
+  const [pipelineApprovalMap, setPipelineApprovalMap] = useState<Record<string, boolean>>(() =>
+    readDraft('pipeline_approvals', {})
+  );
+  const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
+  const [auditSearch, setAuditSearch] = useState<string>(() => readDraft('audit_search', ''));
+  const [knowledgeQuery, setKnowledgeQuery] = useState<string>(() => readDraft('knowledge_query', ''));
+  const [knowledgeResults, setKnowledgeResults] = useState<KnowledgeSearchResult[]>([]);
+  const [systemEvents, setSystemEvents] = useState<SystemEventRecord[]>([]);
+
+  const [showCreateFinding, setShowCreateFinding] = useState<boolean>(() => readDraft('show_finding_form', false));
+  const [newFindingTitle, setNewFindingTitle] = useState<string>(() => readDraft('finding_title', ''));
+  const [newFindingSeverity, setNewFindingSeverity] = useState<'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'>(() =>
+    readDraft('finding_severity', 'HIGH')
+  );
+  const [newFindingSource, setNewFindingSource] = useState<string>(() =>
+    readDraft('finding_source', 'Manual Security Sensor')
+  );
+  const [newFindingEvidence, setNewFindingEvidence] = useState<string>(() => readDraft('finding_evidence', ''));
+  const [newFindingDescription, setNewFindingDescription] = useState<string>(() =>
+    readDraft('finding_description', '')
+  );
 
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -252,8 +416,72 @@ export default function SkyGuardIntelligence() {
   const chatEnd = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    setPage(location.pathname.includes('/intelligence') ? 'intelligence' : 'command');
-  }, [location.pathname]);
+    const params = new URLSearchParams(location.search);
+    const sec = params.get('section') || '';
+    if (VALID_PAGES.has(sec)) {
+      setPageState(sec as Page);
+      writeDraft('active_page', sec);
+    } else if (location.pathname.includes('/intelligence')) {
+      setPageState('intelligence');
+    } else {
+      const saved = readDraft<string>('active_page', 'command');
+      setPageState(VALID_PAGES.has(saved) ? (saved as Page) : 'command');
+    }
+  }, [location.pathname, location.search]);
+
+  useEffect(() => {
+    writeDraft('sidebar_collapsed', collapsed);
+  }, [collapsed]);
+
+  useEffect(() => {
+    writeDraft('prompt_draft', prompt);
+  }, [prompt]);
+
+  useEffect(() => {
+    writeDraft('messages', messages);
+  }, [messages]);
+
+  useEffect(() => {
+    writeDraft('pipeline_nodes', nodes);
+  }, [nodes]);
+
+  useEffect(() => {
+    writeDraft('pipeline_name', pipelineName);
+  }, [pipelineName]);
+
+  useEffect(() => {
+    writeDraft('pipeline_approvals', pipelineApprovalMap);
+  }, [pipelineApprovalMap]);
+
+  useEffect(() => {
+    writeDraft('email_from', manualEmailFrom);
+    writeDraft('email_subject', manualEmailSubject);
+    writeDraft('email_body', manualEmailBody);
+  }, [manualEmailFrom, manualEmailSubject, manualEmailBody]);
+
+  useEffect(() => {
+    writeDraft('show_finding_form', showCreateFinding);
+    writeDraft('finding_title', newFindingTitle);
+    writeDraft('finding_severity', newFindingSeverity);
+    writeDraft('finding_source', newFindingSource);
+    writeDraft('finding_evidence', newFindingEvidence);
+    writeDraft('finding_description', newFindingDescription);
+  }, [
+    showCreateFinding,
+    newFindingTitle,
+    newFindingSeverity,
+    newFindingSource,
+    newFindingEvidence,
+    newFindingDescription,
+  ]);
+
+  useEffect(() => {
+    writeDraft('audit_search', auditSearch);
+  }, [auditSearch]);
+
+  useEffect(() => {
+    writeDraft('knowledge_query', knowledgeQuery);
+  }, [knowledgeQuery]);
 
   useEffect(() => {
     chatEnd.current?.scrollIntoView({ behavior: 'smooth' });
@@ -264,7 +492,15 @@ export default function SkyGuardIntelligence() {
     refreshIntegrations();
     refreshFindings();
     refreshPipelines();
+    refreshPipelineRuns();
     refreshScannedEmails();
+    refreshPersistedFiles();
+    refreshAssistantMessages();
+    refreshSavedInventory();
+    refreshWorkspaceState();
+    refreshAuditLogs();
+    runKnowledgeSearch(knowledgeQuery);
+    refreshSystemEvents();
 
     const unsubscribe = initGmailAuth(
       (user, token) => {
@@ -324,6 +560,135 @@ export default function SkyGuardIntelligence() {
     }
   }
 
+  async function refreshPersistedFiles() {
+    try {
+      const result = await skyguardRequest<any>('/files');
+      const serverFiles = result.files || [];
+      setPersistedFiles(serverFiles);
+      setFileResults(serverFiles);
+      writeDraft('file_results', serverFiles);
+    } catch {
+      // Keep locally hydrated cache on transient errors
+    }
+  }
+
+  async function refreshAssistantMessages() {
+    try {
+      const result = await skyguardRequest<any>('/assistant/messages');
+      if (Array.isArray(result.messages) && result.messages.length > 0) {
+        setMessages(result.messages);
+        writeDraft('messages', result.messages);
+      }
+    } catch {
+      // Keep local messages if offline
+    }
+  }
+
+  async function clearAssistantMessages() {
+    setError('');
+    try {
+      const result = await skyguardRequest<any>('/assistant/messages', { method: 'DELETE' });
+      const next = result.messages || [];
+      setMessages(next);
+      writeDraft('messages', next);
+      setNotice('AI Assistant conversation cleared.');
+    } catch (e: any) {
+      setError(e.message);
+    }
+  }
+
+  async function refreshSavedInventory() {
+    try {
+      const result = await skyguardRequest<any>('/application/inventory');
+      if (result.report) {
+        setInventoryReport(result.report);
+        writeDraft('inventory_report', result.report);
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }
+
+  async function refreshWorkspaceState() {
+    try {
+      const result = await skyguardRequest<any>('/workspace-state');
+      const ws = result.workspaceUiState;
+      if (ws && typeof ws === 'object') {
+        if (!location.pathname.includes('/intelligence') && VALID_PAGES.has(ws.activeSection)) {
+          const params = new URLSearchParams(location.search);
+          if (!params.get('section')) {
+            setPageState(ws.activeSection as Page);
+            writeDraft('active_page', ws.activeSection);
+          }
+        }
+        if (typeof ws.sidebarCollapsed === 'boolean') {
+          setCollapsed(ws.sidebarCollapsed);
+          writeDraft('sidebar_collapsed', ws.sidebarCollapsed);
+        }
+        if (typeof ws.pipelineDraftName === 'string' && ws.pipelineDraftName.trim()) {
+          setPipelineName(ws.pipelineDraftName);
+        }
+        if (Array.isArray(ws.pipelineDraftNodes) && ws.pipelineDraftNodes.length > 0) {
+          setNodes(ws.pipelineDraftNodes);
+        }
+        if (ws.pipelineApprovalMap && typeof ws.pipelineApprovalMap === 'object') {
+          setPipelineApprovalMap(ws.pipelineApprovalMap);
+        }
+      }
+    } catch {
+      // Keep local workspace drafts
+    }
+  }
+
+  function syncPipelineDraftToServer(nextName: string, nextNodes: PipelineNode[], nextApprovals = pipelineApprovalMap) {
+    skyguardRequest('/workspace-state', {
+      method: 'PUT',
+      body: JSON.stringify({
+        pipelineDraftName: nextName,
+        pipelineDraftNodes: nextNodes,
+        pipelineApprovalMap: nextApprovals,
+      }),
+    }).catch(() => {});
+  }
+
+  async function refreshPipelineRuns() {
+    try {
+      const result = await skyguardRequest<any>('/pipelines/runs');
+      setPipelineRuns(result.runs || []);
+    } catch {
+      setPipelineRuns([]);
+    }
+  }
+
+  async function refreshAuditLogs(searchTerm = auditSearch) {
+    try {
+      const qs = searchTerm.trim() ? `?search=${encodeURIComponent(searchTerm.trim())}` : '';
+      const result = await skyguardRequest<any>(`/audit${qs}`);
+      setAuditLogs(result.logs || []);
+    } catch {
+      setAuditLogs([]);
+    }
+  }
+
+  async function runKnowledgeSearch(queryTerm = knowledgeQuery) {
+    try {
+      const qs = queryTerm.trim() ? `?q=${encodeURIComponent(queryTerm.trim())}` : '';
+      const result = await skyguardRequest<any>(`/knowledge/search${qs}`);
+      setKnowledgeResults(result.results || []);
+    } catch {
+      setKnowledgeResults([]);
+    }
+  }
+
+  async function refreshSystemEvents() {
+    try {
+      const result = await skyguardRequest<any>('/events');
+      setSystemEvents(result.events || []);
+    } catch {
+      setSystemEvents([]);
+    }
+  }
+
   async function toggleFindingStatus(finding: Finding) {
     setError('');
     setNotice('');
@@ -334,9 +699,39 @@ export default function SkyGuardIntelligence() {
         body: JSON.stringify({ status: nextStatus }),
       });
       setNotice(`Finding "${finding.title}" updated to ${nextStatus}.`);
-      await Promise.all([refreshFindings(), refreshSecurityData()]);
+      await Promise.all([refreshFindings(), refreshSecurityData(), refreshAuditLogs()]);
     } catch (e: any) {
       setError(e.message);
+    }
+  }
+
+  async function handleCreateFinding(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newFindingTitle.trim() || !newFindingDescription.trim()) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const result = await skyguardRequest<any>('/security/findings', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: newFindingTitle.trim(),
+          severity: newFindingSeverity,
+          source: newFindingSource.trim() || 'Manual Security Sensor',
+          evidence: newFindingEvidence.trim(),
+          description: newFindingDescription.trim(),
+        }),
+      });
+      setNewFindingTitle('');
+      setNewFindingEvidence('');
+      setNewFindingDescription('');
+      setShowCreateFinding(false);
+      setNotice(`Security finding persisted: "${result.finding?.title}" (${result.id}).`);
+      await Promise.all([refreshFindings(), refreshSecurityData(), refreshAuditLogs()]);
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -348,20 +743,26 @@ export default function SkyGuardIntelligence() {
     setBusy(true);
     setError('');
     try {
-      const result = await skyguardRequest<any>('/assistant/chat', {
+      const serverResult = await skyguardRequest<any>('/assistant/chat', {
         method: 'POST',
         body: JSON.stringify({
           message: question,
           history: messages.slice(-16),
         }),
       });
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: result.response || 'The AI service returned no response.',
-        },
-      ]);
+      if (Array.isArray(serverResult.messages) && serverResult.messages.length > 0) {
+        setMessages(serverResult.messages);
+      } else if (typeof serverResult.response === 'string' && serverResult.response.trim()) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: 'assistant',
+            content: serverResult.response.trim(),
+          },
+        ]);
+      } else {
+        throw new Error('The AI service returned an empty reply. Please try your question again.');
+      }
     } catch (e: any) {
       setError(e.message);
       setMessages((prev) => [
@@ -410,7 +811,9 @@ export default function SkyGuardIntelligence() {
       setError('Speech synthesis is unavailable in this browser.');
       return;
     }
+    setError('');
     window.speechSynthesis.cancel();
+    window.speechSynthesis.resume();
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.onstart = () => setSpeaking(true);
     utterance.onend = () => setSpeaking(false);
@@ -435,14 +838,75 @@ export default function SkyGuardIntelligence() {
         method: 'POST',
         body: data,
       });
-      setFileResults((prev) => [...(result.results || []), ...prev]);
+      setFileResults((prev) => {
+        const merged = [...(result.results || []), ...prev.filter((p) => !(result.results || []).some((n: any) => n.id === p.id))];
+        writeDraft('file_results', merged);
+        return merged;
+      });
       setFiles([]);
       setNotice(
         `Analyzed and persisted ${result.count || result.results?.length || 0} file(s) across Vault, Alerts, Findings, and Dashboard.`
       );
-      await Promise.all([refreshFindings(), refreshHealth(), refreshSecurityData()]);
+      await Promise.all([
+        refreshFindings(),
+        refreshHealth(),
+        refreshPersistedFiles(),
+        refreshAuditLogs(),
+        runKnowledgeSearch(),
+        refreshSystemEvents(),
+        refreshSecurityData(),
+      ]);
     } catch (e: any) {
       setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDownloadFile(id: string, filename: string) {
+    setError('');
+    try {
+      await skyguardApi.downloadVaultItem(id, filename);
+      setNotice(`Downloaded "${filename}" from persistent enclave storage.`);
+    } catch (e: any) {
+      setError(e.message || 'Download failed.');
+    }
+  }
+
+  async function handleRescanFile(id: string) {
+    setBusy(true);
+    setError('');
+    try {
+      const res = await skyguardApi.rescanVaultItem(id);
+      if (res.success) {
+        setNotice(`Re-scanned "${res.item?.fileName || res.item?.title}" (${res.item?.dlpStatus}).`);
+        await Promise.all([refreshPersistedFiles(), refreshFindings(), refreshAuditLogs(), refreshSecurityData()]);
+      }
+    } catch (e: any) {
+      setError(e.message || 'Re-scan failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteFile(id: string) {
+    setBusy(true);
+    setError('');
+    try {
+      const res = await skyguardApi.shredVaultItem(id);
+      if (res.success) {
+        setConfirmDeleteFileId(null);
+        setNotice(`Permanently removed file ${id} from persistent enclave storage.`);
+        await Promise.all([
+          refreshPersistedFiles(),
+          refreshFindings(),
+          refreshAuditLogs(),
+          runKnowledgeSearch(),
+          refreshSecurityData(),
+        ]);
+      }
+    } catch (e: any) {
+      setError(e.message || 'Failed to delete file.');
     } finally {
       setBusy(false);
     }
@@ -462,7 +926,69 @@ export default function SkyGuardIntelligence() {
       });
       setSavedPipelines(result.pipelines || []);
       setNotice(`Pipeline saved to persistent disk store: "${result.name}" (${result.id}).`);
-      await refreshHealth();
+      await Promise.all([refreshHealth(), refreshAuditLogs()]);
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function executePipeline(pipeline: SavedPipeline) {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const approved = Boolean(pipelineApprovalMap[pipeline.id]);
+      const result = await skyguardRequest<any>(`/pipelines/${encodeURIComponent(pipeline.id)}/execute`, {
+        method: 'POST',
+        body: JSON.stringify({ approved }),
+      });
+      setPipelineRuns(result.runs || []);
+      setNotice(
+        result.status === 'AWAITING_HUMAN_APPROVAL'
+          ? `Pipeline "${pipeline.name}" paused at human approval gate (${result.runId}). Approve below to resume.`
+          : `Pipeline "${pipeline.name}" executed (${result.status}, run ${result.runId}).`
+      );
+      await Promise.all([refreshAuditLogs(), refreshSystemEvents(), refreshHealth()]);
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function approvePipelineRun(runId: string) {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const result = await skyguardRequest<any>(`/pipelines/runs/${encodeURIComponent(runId)}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setPipelineRuns(result.runs || []);
+      setNotice(`Approved human gate for run ${runId} (${result.run?.status}).`);
+      await Promise.all([refreshAuditLogs(), refreshSystemEvents()]);
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rollbackPipelineRun(runId: string) {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const result = await skyguardRequest<any>(`/pipelines/runs/${encodeURIComponent(runId)}/rollback`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setPipelineRuns(result.runs || []);
+      setNotice(`Rolled back pipeline run ${runId}.`);
+      await Promise.all([refreshAuditLogs(), refreshSystemEvents()]);
     } catch (e: any) {
       setError(e.message);
     } finally {
@@ -579,6 +1105,7 @@ export default function SkyGuardIntelligence() {
         method: 'POST',
       });
       setInventoryReport(result);
+      writeDraft('inventory_report', result);
       setNotice(
         `Application discovery completed: ${result.summary.sourceFiles} source files, ${result.summary.apiRoutesCount} Express routes, ${result.summary.dependenciesCount} runtime dependencies.`
       );
@@ -591,19 +1118,43 @@ export default function SkyGuardIntelligence() {
   }
 
   function addNode() {
-    setNodes((prev) => [
-      ...prev,
-      {
-        id: crypto.randomUUID ? crypto.randomUUID() : `node_${Date.now()}`,
-        name: 'New Processing Step',
-        type: 'processing',
-        enabled: true,
-      },
-    ]);
+    setNodes((prev) => {
+      const next = [
+        ...prev,
+        {
+          id: crypto.randomUUID ? crypto.randomUUID() : `node_${Date.now()}`,
+          name: 'New Processing Step',
+          type: 'processing',
+          enabled: true,
+        },
+      ];
+      syncPipelineDraftToServer(pipelineName, next);
+      return next;
+    });
   }
 
   function updateNode(id: string, changes: Partial<PipelineNode>) {
-    setNodes((prev) => prev.map((node) => (node.id === id ? { ...node, ...changes } : node)));
+    setNodes((prev) => {
+      const next = prev.map((node) => (node.id === id ? { ...node, ...changes } : node));
+      syncPipelineDraftToServer(pipelineName, next);
+      return next;
+    });
+  }
+
+  function removeNode(id: string) {
+    setNodes((prev) => {
+      const next = prev.filter((n) => n.id !== id);
+      syncPipelineDraftToServer(pipelineName, next);
+      return next;
+    });
+  }
+
+  function togglePipelineApproval(pipelineId: string, approved: boolean) {
+    setPipelineApprovalMap((prev) => {
+      const next = { ...prev, [pipelineId]: approved };
+      syncPipelineDraftToServer(pipelineName, nodes, next);
+      return next;
+    });
   }
 
   function exportJsonReport() {
@@ -613,8 +1164,10 @@ export default function SkyGuardIntelligence() {
       findings,
       scannedEmails,
       fileResults,
+      persistedFilesCount: persistedFiles.length,
       vaultItemsCount: securityState.vaultItems.length,
       pipelines: savedPipelines,
+      pipelineRuns,
       inventorySummary: inventoryReport?.summary || null,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -624,6 +1177,31 @@ export default function SkyGuardIntelligence() {
     a.download = 'skyguard-intelligence-report.json';
     a.click();
     URL.revokeObjectURL(url);
+  }
+
+  async function downloadRecoverySnapshot() {
+    setError('');
+    setNotice('');
+    try {
+      const token = getAuthToken();
+      const response = await fetch(`${API}/backup/export`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error(text || `Backup export failed (${response.status})`);
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'skyguard-recovery-snapshot.json';
+      a.click();
+      URL.revokeObjectURL(url);
+      setNotice('Sanitized enclave recovery snapshot exported.');
+    } catch (e: any) {
+      setError(e.message);
+    }
   }
 
   function renderFindingsList() {
@@ -664,6 +1242,89 @@ export default function SkyGuardIntelligence() {
             </button>
           </div>
         ))}
+      </div>
+    );
+  }
+
+  function renderThreats() {
+    return (
+      <div className="space-y-4">
+        <div className="bg-[#0d192a] border border-[#1c3049] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-[#e8eef9]">Security Findings &amp; Threat Register</h3>
+            <p className="text-xs text-[#8295b0]">
+              Record verified security findings directly into the persistent enclave ledger or triage existing findings.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowCreateFinding((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#087bc4] hover:bg-[#0989db] text-white text-xs font-medium cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            {showCreateFinding ? 'Cancel New Finding' : 'Create Security Finding'}
+          </button>
+        </div>
+
+        {showCreateFinding && (
+          <form
+            onSubmit={handleCreateFinding}
+            className="bg-[#0d192a] border border-[#2a4b6b] rounded-xl p-5 space-y-3"
+          >
+            <h4 className="text-xs font-mono uppercase tracking-wider text-[#67c1ff]">New Security Finding</h4>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input
+                type="text"
+                required
+                value={newFindingTitle}
+                onChange={(e) => setNewFindingTitle(e.target.value)}
+                placeholder="Finding title (e.g. Exposed IAM access key)"
+                className="bg-[#081321] border border-[#263c57] text-[#eaf3ff] rounded-lg px-3 py-2 text-xs outline-none focus:border-[#35aaff]"
+              />
+              <select
+                value={newFindingSeverity}
+                onChange={(e) => setNewFindingSeverity(e.target.value as 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW')}
+                className="bg-[#081321] border border-[#263c57] text-[#eaf3ff] rounded-lg px-3 py-2 text-xs outline-none focus:border-[#35aaff]"
+              >
+                <option value="CRITICAL">CRITICAL</option>
+                <option value="HIGH">HIGH</option>
+                <option value="MEDIUM">MEDIUM</option>
+                <option value="LOW">LOW</option>
+              </select>
+              <input
+                type="text"
+                value={newFindingSource}
+                onChange={(e) => setNewFindingSource(e.target.value)}
+                placeholder="Source sensor or team"
+                className="bg-[#081321] border border-[#263c57] text-[#eaf3ff] rounded-lg px-3 py-2 text-xs outline-none focus:border-[#35aaff]"
+              />
+              <input
+                type="text"
+                value={newFindingEvidence}
+                onChange={(e) => setNewFindingEvidence(e.target.value)}
+                placeholder="Affected asset or evidence reference"
+                className="bg-[#081321] border border-[#263c57] text-[#eaf3ff] rounded-lg px-3 py-2 text-xs outline-none focus:border-[#35aaff]"
+              />
+            </div>
+            <textarea
+              required
+              rows={3}
+              value={newFindingDescription}
+              onChange={(e) => setNewFindingDescription(e.target.value)}
+              placeholder="Describe the verified security issue, impact, and context..."
+              className="w-full bg-[#081321] border border-[#263c57] text-[#eaf3ff] rounded-lg px-3 py-2 text-xs outline-none focus:border-[#35aaff]"
+            />
+            <button
+              type="submit"
+              disabled={busy || !newFindingTitle.trim() || !newFindingDescription.trim()}
+              className="px-4 py-2 rounded-lg bg-[#087bc4] hover:bg-[#0989db] disabled:opacity-45 text-white text-xs font-medium cursor-pointer"
+            >
+              {busy ? 'Saving...' : 'Persist Finding'}
+            </button>
+          </form>
+        )}
+
+        {renderFindingsList()}
       </div>
     );
   }
@@ -742,9 +1403,18 @@ export default function SkyGuardIntelligence() {
               {health?.geminiConfigured ? 'Server-Side Gemini 4 AI (gemini-4-hydrogen)' : 'Server AI Provider Not Configured'}
             </strong>
           </span>
-          <span className="font-mono text-[11px] tabular-nums">
-            Grounded Telemetry: {findings.length} Findings · {securityState.vaultItems.length} Vault Files
-          </span>
+          <div className="flex items-center gap-3">
+            <span className="font-mono text-[11px] tabular-nums">
+              Grounded Telemetry: {findings.length} Findings · {securityState.vaultItems.length} Vault Files
+            </span>
+            <button
+              type="button"
+              onClick={clearAssistantMessages}
+              className="px-2.5 py-1 rounded border border-[#2a4b6b] bg-[#142943] hover:bg-[#1a3454] text-[#b9e2ff] text-[11px] cursor-pointer"
+            >
+              Reset Chat
+            </button>
+          </div>
         </div>
 
         <div className="h-[430px] overflow-y-auto bg-[#081321] border border-[#20344e] rounded-xl p-4 flex flex-col gap-3.5">
@@ -977,8 +1647,9 @@ export default function SkyGuardIntelligence() {
         <div className="bg-[#0d192a] border border-[#1c3049] rounded-xl p-5 space-y-3">
           <h3 className="text-sm font-semibold text-[#e8eef9]">Secure Document Intelligence</h3>
           <p className="text-xs text-[#8295b0]">
-            Upload business documents, source code, spreadsheets, emails, and reports for multipart server-side DLP
-            inspection, persistent enclave storage (`data/uploads/*.bin`), and cross-screen digestion.
+            Upload PDFs, Word documents (.docx), Excel workbooks (.xlsx), ZIP archives, images (OCR), source code, and
+            emails for deep text extraction, SHA-256 deduplication, optional VirusTotal reputation check, and
+            persistent enclave storage.
           </p>
           <input
             type="file"
@@ -1000,25 +1671,107 @@ export default function SkyGuardIntelligence() {
           </div>
         </div>
 
-        <div className="text-[15px] font-bold text-[#e8eef9]">Analysis Results</div>
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-[15px] font-bold text-[#e8eef9]">
+            Saved &amp; Analyzed Files ({fileResults.length})
+          </div>
+          <button
+            type="button"
+            onClick={refreshPersistedFiles}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#2a4b6b] bg-[#142943] text-[#b9e2ff] text-xs cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Sync Saved Files
+          </button>
+        </div>
+
         {fileResults.length > 0 ? (
           <div className="flex flex-col gap-2.5">
             {fileResults.map((r, i) => (
-              <div key={r.id || i} className="bg-[#101e31] border border-[#243850] rounded-lg p-4 space-y-2">
+              <div key={r.id || i} className="bg-[#101e31] border border-[#243850] rounded-lg p-4 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <strong className="text-sm text-[#e8eef9]">{r.filename}</strong>
-                  <div className="flex items-center gap-2">
+                  <strong className="text-sm text-[#e8eef9]">{r.filename || r.title}</strong>
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-semibold ${severityPillClasses(r.dlpStatus || 'CLEAN')}`}>
                       {r.dlpStatus}
                     </span>
+                    {r.parser && (
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#142943] text-[#67c1ff]">
+                        {r.parser} · {r.charactersExtracted ?? 0} chars
+                      </span>
+                    )}
+                    {r.duplicate && (
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#493d20] text-[#f5d58a] border border-[#6e5c31]">
+                        DUPLICATE ({r.duplicateOfId})
+                      </span>
+                    )}
+                    {r.threatIntel?.status && (
+                      <span className={`text-[10px] font-mono px-2 py-0.5 rounded ${severityPillClasses(r.threatIntel.status)}`}>
+                        Intel: {r.threatIntel.status}
+                      </span>
+                    )}
                     <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#1b3048] text-[#9fcfff]">
-                      {r.sizeLabel}
+                      {r.sizeLabel || r.fileSize}
                     </span>
                   </div>
                 </div>
-                <p className="text-xs text-[#8295b0]">{r.summary || 'Analysis completed.'}</p>
-                <div className="text-[11px] font-mono text-[#7388a5]">
-                  SHA-256: {r.sha256Hash} · Vault ID: {r.id}
+                <p className="text-xs text-[#8295b0]">{r.summary || 'Saved and verified in Vault enclave.'}</p>
+                {Array.isArray(r.warnings) && r.warnings.length > 0 && (
+                  <div className="text-[11px] font-mono text-[#f5d58a] bg-[#493d20]/40 border border-[#6e5c31] rounded px-2.5 py-1.5">
+                    Parser warnings: {r.warnings.join(' · ')}
+                  </div>
+                )}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="text-[11px] font-mono text-[#7388a5]">
+                    SHA-256: {r.sha256Hash} · Vault ID: {r.id}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadFile(r.id, r.filename || `${r.id}.bin`)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#2a4b6b] bg-[#142943] hover:bg-[#1a3454] text-[#b9e2ff] text-[11px] cursor-pointer"
+                    >
+                      <Download className="w-3 h-3" />
+                      Download
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleRescanFile(r.id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#2a4b6b] bg-[#142943] hover:bg-[#1a3454] text-[#b9e2ff] text-[11px] cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      Re-Scan
+                    </button>
+                    {confirmDeleteFileId === r.id ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleDeleteFile(r.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#773449] text-white text-[11px] font-semibold cursor-pointer"
+                        >
+                          Confirm Shred
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteFileId(null)}
+                          className="px-2 py-1 rounded border border-[#2a4b6b] text-[#8295b0] text-[11px] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteFileId(r.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#351c26] border border-[#773449] text-[#ff9eae] text-[11px] cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Shred
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <pre className="whitespace-pre-wrap text-[11px] font-mono text-[#9fcfff] bg-[#081321] border border-[#20344e] rounded-lg p-2.5">
                   {JSON.stringify(r.findings || [], null, 2)}
@@ -1027,8 +1780,8 @@ export default function SkyGuardIntelligence() {
             ))}
           </div>
         ) : (
-          <div className="bg-[#0d192a] border border-[#1c3049] rounded-xl p-7 text-center text-xs text-[#7186a2]">
-            No new files analyzed in this view yet. ({securityState.vaultItems.length} files currently stored in Vault.)
+          <div className="bg-[#0d192a] border border-[#1c3049] rounded-xl p-6 text-center text-xs text-[#7186a2]">
+            No files stored in Vault yet. Upload documents or code above to save permanently and analyze them.
           </div>
         )}
       </div>
@@ -1043,7 +1796,8 @@ export default function SkyGuardIntelligence() {
             <div>
               <h3 className="text-sm font-semibold text-[#e8eef9]">Workflow Designer</h3>
               <p className="text-xs text-[#8295b0] mt-1">
-                Configure workflow stages and persist them to disk in `skyguard-state.json`.
+                Configure workflow stages (trigger, security, AI, human approval, processing, notification) and persist
+                them to disk in `skyguard-state.json`.
               </p>
             </div>
             <button
@@ -1060,11 +1814,12 @@ export default function SkyGuardIntelligence() {
             <input
               value={pipelineName}
               onChange={(e) => setPipelineName(e.target.value)}
+              onBlur={(e) => syncPipelineDraftToServer(e.target.value, nodes)}
               className="w-full bg-[#081321] border border-[#263c57] text-[#eaf3ff] rounded-lg px-3 py-2 text-xs outline-none focus:border-[#35aaff]"
             />
           </div>
 
-          <div className="flex flex-col gap-3 max-w-2xl">
+          <div className="flex flex-col gap-3 max-w-3xl">
             {nodes.map((node, index) => (
               <div
                 key={node.id}
@@ -1074,11 +1829,25 @@ export default function SkyGuardIntelligence() {
                   <div className="text-[11px] font-mono text-[#8295b0]">
                     STEP {index + 1} · {node.type.toUpperCase()}
                   </div>
-                  <input
-                    className="w-full bg-[#081321] border border-[#263c57] text-[#eaf3ff] rounded-lg px-3 py-2 text-xs outline-none"
-                    value={node.name}
-                    onChange={(e) => updateNode(node.id, { name: e.target.value })}
-                  />
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      className="flex-1 bg-[#081321] border border-[#263c57] text-[#eaf3ff] rounded-lg px-3 py-2 text-xs outline-none"
+                      value={node.name}
+                      onChange={(e) => updateNode(node.id, { name: e.target.value })}
+                    />
+                    <select
+                      value={node.type}
+                      onChange={(e) => updateNode(node.id, { type: e.target.value })}
+                      className="bg-[#081321] border border-[#263c57] text-[#eaf3ff] rounded-lg px-2.5 py-2 text-xs outline-none"
+                    >
+                      <option value="trigger">Trigger</option>
+                      <option value="security">Security Check</option>
+                      <option value="ai">AI Analysis</option>
+                      <option value="approval">Human Approval Gate</option>
+                      <option value="processing">Processing / Merkle</option>
+                      <option value="notification">Notification Event</option>
+                    </select>
+                  </div>
                 </div>
                 <label className="inline-flex items-center gap-2 text-xs text-[#8295b0] cursor-pointer">
                   <input
@@ -1089,7 +1858,7 @@ export default function SkyGuardIntelligence() {
                   Enabled
                 </label>
                 <button
-                  onClick={() => setNodes((prev) => prev.filter((n) => n.id !== node.id))}
+                  onClick={() => removeNode(node.id)}
                   className="px-2.5 py-1.5 rounded-lg bg-[#351c26] border border-[#773449] text-[#ff9eae] text-xs cursor-pointer"
                   aria-label="Remove pipeline node"
                 >
@@ -1119,7 +1888,7 @@ export default function SkyGuardIntelligence() {
               {savedPipelines.map((p) => (
                 <div
                   key={p.id}
-                  className="bg-[#101e31] border border-[#243850] rounded-lg p-3.5 flex items-center justify-between gap-3"
+                  className="bg-[#101e31] border border-[#243850] rounded-lg p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
                 >
                   <div>
                     <div className="text-sm font-semibold text-[#e8eef9]">{p.name}</div>
@@ -1128,12 +1897,121 @@ export default function SkyGuardIntelligence() {
                       {p.createdBy}
                     </div>
                   </div>
-                  <button
-                    onClick={() => removeSavedPipeline(p.id)}
-                    className="px-3 py-1.5 rounded-lg bg-[#351c26] border border-[#773449] text-[#ff9eae] text-xs cursor-pointer"
-                  >
-                    Delete
-                  </button>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label className="inline-flex items-center gap-1.5 text-xs text-[#b9e2ff] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(pipelineApprovalMap[p.id])}
+                        onChange={(e) => togglePipelineApproval(p.id, e.target.checked)}
+                      />
+                      Approve execution
+                    </label>
+                    <button
+                      disabled={busy}
+                      onClick={() => executePipeline(p)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#087bc4] hover:bg-[#0989db] disabled:opacity-45 text-white text-xs font-medium cursor-pointer"
+                    >
+                      <Play className="w-3 h-3" />
+                      Execute Pipeline
+                    </button>
+                    <button
+                      onClick={() => removeSavedPipeline(p.id)}
+                      className="px-3 py-1.5 rounded-lg bg-[#351c26] border border-[#773449] text-[#ff9eae] text-xs cursor-pointer"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="bg-[#0d192a] border border-[#1c3049] rounded-xl p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-[#e8eef9]">
+              Pipeline Runs &amp; Human Approval Gates ({pipelineRuns.length})
+            </h3>
+            <button
+              type="button"
+              onClick={refreshPipelineRuns}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#2a4b6b] bg-[#142943] text-[#b9e2ff] text-xs cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh Runs
+            </button>
+          </div>
+
+          {pipelineRuns.length === 0 ? (
+            <div className="text-xs text-[#7186a2]">
+              No pipeline runs recorded yet. Approve and execute a pipeline above to see stage outputs and gate
+              controls.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {pipelineRuns.map((run) => (
+                <div key={run.id} className="bg-[#101e31] border border-[#243850] rounded-lg p-4 space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <strong className="text-sm text-[#e8eef9]">{run.pipelineName}</strong>
+                        <span
+                          className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-semibold ${severityPillClasses(
+                            run.status === 'ROLLED_BACK'
+                              ? 'CRITICAL'
+                              : run.status === 'AWAITING_HUMAN_APPROVAL'
+                              ? 'MEDIUM'
+                              : 'CLEAN'
+                          )}`}
+                        >
+                          {run.status}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-[#7388a5] mt-0.5">
+                        Run: {run.id} · Initiated by {run.initiatedBy}
+                        {run.humanApprovedBy ? ` · Gate approved by ${run.humanApprovedBy}` : ''}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {run.status === 'AWAITING_HUMAN_APPROVAL' && (
+                        <button
+                          disabled={busy}
+                          onClick={() => approvePipelineRun(run.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#193b34] border border-[#2a5c51] text-[#8be1bd] text-xs font-medium cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Approve &amp; Resume
+                        </button>
+                      )}
+                      {run.status !== 'ROLLED_BACK' && (
+                        <button
+                          disabled={busy}
+                          onClick={() => rollbackPipelineRun(run.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#351c26] border border-[#773449] text-[#ff9eae] text-xs cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          Rollback
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    {run.results.map((step, sIdx) => (
+                      <div
+                        key={`${run.id}-${step.nodeId}-${sIdx}`}
+                        className="bg-[#081321] border border-[#20344e] rounded px-3 py-2 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                      >
+                        <div>
+                          <span className="font-semibold text-[#e8eef9]">{step.nodeName}</span>{' '}
+                          <span className="font-mono text-[10px] text-[#67c1ff]">({step.type})</span>
+                          <div className="text-[11px] text-[#8295b0] mt-0.5">{step.summary}</div>
+                        </div>
+                        <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#142943] text-[#9fcfff] self-start sm:self-center">
+                          {step.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               ))}
             </div>
@@ -1300,24 +2178,55 @@ export default function SkyGuardIntelligence() {
 
   function renderMonitoring() {
     return (
-      <div className="bg-[#0d192a] border border-[#1c3049] rounded-xl p-5 space-y-3">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-[#e8eef9]">System Health</h3>
-          <button
-            onClick={refreshHealth}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-[#2a4b6b] bg-[#142943] text-[#b9e2ff] text-xs cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
-          </button>
+      <div className="space-y-4">
+        <div className="bg-[#0d192a] border border-[#1c3049] rounded-xl p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-[#e8eef9]">System Health</h3>
+            <button
+              onClick={() => {
+                refreshHealth();
+                refreshSystemEvents();
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-[#2a4b6b] bg-[#142943] text-[#b9e2ff] text-xs cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh
+            </button>
+          </div>
+          <pre className="whitespace-pre-wrap text-xs font-mono tabular-nums text-[#9fcfff] bg-[#081321] border border-[#20344e] rounded-lg p-4">
+            {JSON.stringify(health, null, 2)}
+          </pre>
+          <p className="text-xs text-[#8295b0]">
+            Live server runtime telemetry: process uptime, memory heap usage, disk persistence verification, and
+            real-time state counters.
+          </p>
         </div>
-        <pre className="whitespace-pre-wrap text-xs font-mono tabular-nums text-[#9fcfff] bg-[#081321] border border-[#20344e] rounded-lg p-4">
-          {JSON.stringify(health, null, 2)}
-        </pre>
-        <p className="text-xs text-[#8295b0]">
-          Live server runtime telemetry: process uptime, memory heap usage, disk persistence verification, and
-          real-time state counters.
-        </p>
+
+        <div className="bg-[#0d192a] border border-[#1c3049] rounded-xl p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-[#e8eef9]">
+            Live Enclave Event Stream ({systemEvents.length})
+          </h3>
+          {systemEvents.length === 0 ? (
+            <div className="text-xs text-[#7186a2]">No live system events captured yet.</div>
+          ) : (
+            <div className="space-y-2 max-h-[380px] overflow-y-auto">
+              {systemEvents.slice(0, 30).map((ev) => (
+                <div key={ev.id} className="bg-[#101e31] border border-[#243850] rounded-lg p-3 space-y-1">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-xs font-semibold text-[#e8eef9]">{ev.module || ev.type}</span>
+                    <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-semibold ${severityPillClasses(ev.severity)}`}>
+                      {ev.severity.toUpperCase()}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#8295b0]">{ev.description}</p>
+                  <div className="text-[11px] font-mono text-[#7388a5]">
+                    {ev.origin} · {ev.status} · {ev.createdAt}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -1360,32 +2269,176 @@ export default function SkyGuardIntelligence() {
             Ask AI to Analyze Business
           </button>
         </div>
+
+        <div className="bg-[#0d192a] border border-[#1c3049] rounded-xl p-5 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-[#e8eef9]">Indexed Business Knowledge Search</h3>
+              <p className="text-xs text-[#8295b0]">
+                Search across extracted PDF, DOCX, XLSX, ZIP, source code, and scanned email content persisted in the
+                enclave.
+              </p>
+            </div>
+            {knowledgeResults.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const summaryNames = knowledgeResults
+                    .slice(0, 5)
+                    .map((r) => `${r.filename} (${r.dlpStatus})`)
+                    .join(', ');
+                  setPrompt(
+                    `Analyze these indexed knowledge matches and summarize key risks or action items: ${summaryNames}`
+                  );
+                  setPage('assistant');
+                }}
+                className="px-3.5 py-1.5 rounded-lg border border-[#2a4b6b] bg-[#142943] hover:bg-[#1a3454] text-[#b9e2ff] text-xs font-medium cursor-pointer"
+              >
+                Ask AI About Matches
+              </button>
+            )}
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              runKnowledgeSearch(knowledgeQuery);
+            }}
+            className="flex gap-2"
+          >
+            <input
+              type="text"
+              value={knowledgeQuery}
+              onChange={(e) => setKnowledgeQuery(e.target.value)}
+              placeholder="Search keywords across uploaded files, resumes, invoices, and emails..."
+              className="flex-1 bg-[#081321] border border-[#263c57] text-[#eaf3ff] rounded-lg px-3 py-2 text-xs outline-none focus:border-[#35aaff]"
+            />
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#087bc4] hover:bg-[#0989db] text-white text-xs font-medium cursor-pointer"
+            >
+              <Search className="w-3.5 h-3.5" />
+              Search Knowledge
+            </button>
+          </form>
+
+          {knowledgeResults.length === 0 ? (
+            <div className="text-xs text-[#7186a2]">No matching knowledge records found.</div>
+          ) : (
+            <div className="space-y-2">
+              {knowledgeResults.map((kr) => (
+                <div key={`${kr.kind}-${kr.id}`} className="bg-[#101e31] border border-[#243850] rounded-lg p-3 space-y-1">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-xs font-semibold text-[#e8eef9]">{kr.filename || kr.title}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#142943] text-[#67c1ff]">
+                        {kr.kind}
+                      </span>
+                      <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-semibold ${severityPillClasses(kr.dlpStatus)}`}>
+                        {kr.dlpStatus}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="text-xs text-[#8295b0]">{kr.snippet}</p>
+                  <div className="text-[11px] font-mono text-[#7388a5]">
+                    Ref: {kr.sha256Hash?.slice(0, 16)}... · Match score: {kr.score}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     );
   }
 
   function renderReports() {
     return (
-      <div className="bg-[#0d192a] border border-[#1c3049] rounded-xl p-5 space-y-3">
-        <h3 className="text-sm font-semibold text-[#e8eef9]">Security &amp; Business Reports</h3>
-        <p className="text-xs text-[#8295b0]">
-          Generate downloadable JSON audit snapshots directly from verified backend findings, scanned emails, saved
-          workflows, and runtime health.
-        </p>
-        <div className="flex flex-wrap gap-2.5 pt-1">
-          <button
-            onClick={refreshFindings}
-            className="px-4 py-2 rounded-lg border border-[#2a4b6b] bg-[#142943] hover:bg-[#1a3454] text-[#b9e2ff] text-xs font-medium cursor-pointer"
-          >
-            Refresh Findings
-          </button>
-          <button
-            onClick={exportJsonReport}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#087bc4] hover:bg-[#0989db] text-white text-xs font-medium cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            Export Current Data (.json)
-          </button>
+      <div className="space-y-4">
+        <div className="bg-[#0d192a] border border-[#1c3049] rounded-xl p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-[#e8eef9]">Security &amp; Business Reports</h3>
+          <p className="text-xs text-[#8295b0]">
+            Generate downloadable JSON audit snapshots directly from verified backend findings, scanned emails, saved
+            workflows, and full enclave state backups.
+          </p>
+          <div className="flex flex-wrap gap-2.5 pt-1">
+            <button
+              onClick={refreshFindings}
+              className="px-4 py-2 rounded-lg border border-[#2a4b6b] bg-[#142943] hover:bg-[#1a3454] text-[#b9e2ff] text-xs font-medium cursor-pointer"
+            >
+              Refresh Findings
+            </button>
+            <button
+              onClick={exportJsonReport}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#087bc4] hover:bg-[#0989db] text-white text-xs font-medium cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export Current Data (.json)
+            </button>
+            <button
+              onClick={downloadRecoverySnapshot}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[#2a4b6b] bg-[#142943] hover:bg-[#1a3454] text-[#b9e2ff] text-xs font-medium cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download Recovery Snapshot
+            </button>
+          </div>
+        </div>
+
+        <div className="bg-[#0d192a] border border-[#1c3049] rounded-xl p-5 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-[#e8eef9]">
+              Tamper-Evident Audit Trail ({auditLogs.length})
+            </h3>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                refreshAuditLogs(auditSearch);
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="text"
+                value={auditSearch}
+                onChange={(e) => setAuditSearch(e.target.value)}
+                placeholder="Filter action, user, entity..."
+                className="bg-[#081321] border border-[#263c57] text-[#eaf3ff] rounded-lg px-3 py-1.5 text-xs outline-none focus:border-[#35aaff]"
+              />
+              <button
+                type="submit"
+                className="px-3 py-1.5 rounded-lg border border-[#2a4b6b] bg-[#142943] text-[#b9e2ff] text-xs cursor-pointer"
+              >
+                Filter
+              </button>
+            </form>
+          </div>
+          {auditLogs.length === 0 ? (
+            <div className="text-xs text-[#7186a2]">No audit log entries match the current filter.</div>
+          ) : (
+            <div className="overflow-x-auto max-h-[380px]">
+              <table className="w-full border-collapse text-xs font-mono tabular-nums">
+                <thead>
+                  <tr className="border-b border-[#22354d] text-[#8298b4]">
+                    <th className="py-2 px-2.5 text-left font-medium">Action</th>
+                    <th className="py-2 px-2.5 text-left font-medium">Actor</th>
+                    <th className="py-2 px-2.5 text-left font-medium">Entity</th>
+                    <th className="py-2 px-2.5 text-left font-medium">Timestamp</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {auditLogs.slice(0, 50).map((log) => (
+                    <tr key={log.id} className="border-b border-[#22354d]/60">
+                      <td className="py-2 px-2.5 text-[#67c1ff]">{log.action}</td>
+                      <td className="py-2 px-2.5 text-[#e8eef9]">{log.userId}</td>
+                      <td className="py-2 px-2.5 text-[#8295b0]">
+                        {log.entity} ({log.entityId})
+                      </td>
+                      <td className="py-2 px-2.5 text-[#7388a5]">{log.createdAt}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -1423,12 +2476,21 @@ export default function SkyGuardIntelligence() {
             <div className="text-[#8be1bd] mt-1">STRICT MEMORY ONLY</div>
           </div>
         </div>
-        <button
-          onClick={refreshHealth}
-          className="px-4 py-2 rounded-lg border border-[#2a4b6b] bg-[#142943] text-[#b9e2ff] text-xs font-medium cursor-pointer"
-        >
-          Check Backend
-        </button>
+        <div className="flex flex-wrap gap-2.5 pt-1">
+          <button
+            onClick={refreshHealth}
+            className="px-4 py-2 rounded-lg border border-[#2a4b6b] bg-[#142943] text-[#b9e2ff] text-xs font-medium cursor-pointer"
+          >
+            Check Backend
+          </button>
+          <button
+            onClick={downloadRecoverySnapshot}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#087bc4] hover:bg-[#0989db] text-white text-xs font-medium cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Export Recovery Backup
+          </button>
+        </div>
       </div>
     );
   }
@@ -1493,7 +2555,7 @@ export default function SkyGuardIntelligence() {
       case 'email':
         return renderEmailProtection();
       case 'threats':
-        return renderFindingsList();
+        return renderThreats();
       case 'files':
         return renderFiles();
       case 'intelligence':
@@ -1535,7 +2597,14 @@ export default function SkyGuardIntelligence() {
             </div>
           )}
           <button
-            onClick={() => setCollapsed(!collapsed)}
+            onClick={() => {
+              const next = !collapsed;
+              setCollapsed(next);
+              skyguardRequest('/workspace-state', {
+                method: 'PUT',
+                body: JSON.stringify({ sidebarCollapsed: next }),
+              }).catch(() => {});
+            }}
             className="p-1.5 rounded-lg border border-[#25405d] bg-[#102138] text-[#91a4c0] hover:text-white cursor-pointer"
             title={collapsed ? 'Expand Navigation' : 'Collapse Navigation'}
           >

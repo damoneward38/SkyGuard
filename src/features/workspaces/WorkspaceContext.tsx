@@ -8,7 +8,8 @@ import {
   AlertIncident 
 } from '../../types';
 import { initialInventoryAssets, initialAlerts } from '../../services/mockSecurityApi';
-import { skyguardApi, authFetch } from '../../services/skyguardApi';
+import { skyguardApi, authFetch, getAuthToken } from '../../services/skyguardApi';
+import { useAuth } from '../auth/AuthContext';
 
 function generateSecureHex(bytes = 3): string {
   const arr = new Uint8Array(bytes);
@@ -376,6 +377,7 @@ interface WorkspaceContextType {
 const WorkspaceContext = createContext<WorkspaceContextType | undefined>(undefined);
 
 export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { isAuthenticated, isLoading: isAuthLoading } = useAuth();
   const [workspaces, setWorkspaces] = useState<WorkspaceNode[]>(() => {
     const saved = localStorage.getItem('skyguard_workspaces');
     if (saved) {
@@ -405,9 +407,53 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return INITIAL_CANONICAL_AUDIT_LOGS;
   });
 
+  const hasHydratedServerRef = React.useRef(false);
+
+  useEffect(() => {
+    if (isAuthLoading) return;
+    if (!isAuthenticated || !getAuthToken()) {
+      hasHydratedServerRef.current = false;
+      return;
+    }
+    let mounted = true;
+    Promise.all([
+      skyguardApi.getWorkspaceUiState().catch(() => null),
+      authFetch('/api/audit').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    ]).then(([uiRes, audRes]) => {
+      if (!mounted) return;
+      const savedHierarchy = uiRes?.workspaceUiState?.workspaceHierarchy;
+      if (savedHierarchy && typeof savedHierarchy === 'object') {
+        if (Array.isArray(savedHierarchy.workspaces) && savedHierarchy.workspaces.length > 0) {
+          setWorkspaces(savedHierarchy.workspaces);
+        }
+        if (typeof savedHierarchy.activeWorkspaceId === 'string' && savedHierarchy.activeWorkspaceId) {
+          setActiveWorkspaceId(savedHierarchy.activeWorkspaceId);
+        }
+      }
+      if (audRes && Array.isArray(audRes.records) && audRes.records.length > 0) {
+        const canonical = INITIAL_CANONICAL_AUDIT_LOGS.filter(
+          (seed) => !audRes.records.some((rec: AuditLogRecord) => rec.id === seed.id)
+        );
+        setAuditLogs([...audRes.records, ...canonical]);
+      }
+      hasHydratedServerRef.current = true;
+    });
+
+    return () => {
+      mounted = false;
+    };
+  }, [isAuthLoading, isAuthenticated]);
+
   useEffect(() => {
     localStorage.setItem('skyguard_workspaces', JSON.stringify(workspaces));
-  }, [workspaces]);
+    if (hasHydratedServerRef.current && isAuthenticated && getAuthToken()) {
+      skyguardApi
+        .saveWorkspaceUiState({
+          workspaceHierarchy: { workspaces, activeWorkspaceId },
+        })
+        .catch(() => {});
+    }
+  }, [workspaces, activeWorkspaceId, isAuthenticated]);
 
   useEffect(() => {
     localStorage.setItem('skyguard_active_workspace_id', activeWorkspaceId);

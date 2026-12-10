@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   BarChart3, 
   Download, 
@@ -11,12 +11,52 @@ import {
   Sparkles
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
-import { authFetch } from '../services/skyguardApi';
+import { authFetch, skyguardApi } from '../services/skyguardApi';
 
 export default function Reports() {
   const { user } = useAuth();
-  const [reportPeriod, setReportPeriod] = useState<'monthly' | 'quarterly' | 'annual'>('quarterly');
+  const [reportPeriod, setReportPeriodState] = useState<'monthly' | 'quarterly' | 'annual'>(() => {
+    try {
+      const saved = localStorage.getItem('skyguard_reports_period');
+      if (saved === 'monthly' || saved === 'quarterly' || saved === 'annual') return saved;
+    } catch {
+      // ignore
+    }
+    return 'quarterly';
+  });
   const [isExporting, setIsExporting] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    skyguardApi
+      .getWorkspaceUiState()
+      .then((res) => {
+        if (!mounted) return;
+        const p = res?.workspaceUiState?.reportsPeriod;
+        if (p === 'monthly' || p === 'quarterly' || p === 'annual') {
+          setReportPeriodState(p);
+          try {
+            localStorage.setItem('skyguard_reports_period', p);
+          } catch {
+            // ignore
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const setReportPeriod = (nextPeriod: 'monthly' | 'quarterly' | 'annual') => {
+    setReportPeriodState(nextPeriod);
+    try {
+      localStorage.setItem('skyguard_reports_period', nextPeriod);
+    } catch {
+      // ignore
+    }
+    skyguardApi.saveWorkspaceUiState({ reportsPeriod: nextPeriod }).catch(() => {});
+  };
 
   const handleExportPDF = () => {
     setIsExporting(true);

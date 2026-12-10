@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   FileCheck2, 
   Download, 
@@ -12,13 +12,78 @@ import {
 } from 'lucide-react';
 import { initialFrameworks } from '../services/mockSecurityApi';
 import { skyguardApi } from '../services/skyguardApi';
+import { useSecurityData } from '../features/security/SecurityDataContext';
 import { ComplianceFramework } from '../types';
 
+function readComplianceDraft(): { selectedFrameworkId?: string; searchQuery?: string } {
+  try {
+    const raw = localStorage.getItem('skyguard_compliance_center');
+    if (raw) return JSON.parse(raw);
+  } catch {
+    // ignore storage errors
+  }
+  return {};
+}
+
 export default function ComplianceCenter() {
-  const [frameworks, setFrameworks] = useState<ComplianceFramework[]>(initialFrameworks);
-  const [selectedFramework, setSelectedFramework] = useState<ComplianceFramework>(initialFrameworks[0]);
-  const [searchQuery, setSearchQuery] = useState('');
+  const { state } = useSecurityData();
+  const frameworks: ComplianceFramework[] =
+    state.complianceFrameworks.length > 0 ? state.complianceFrameworks : initialFrameworks;
+
+  const initialDraft = readComplianceDraft();
+  const [selectedFrameworkId, setSelectedFrameworkId] = useState<string>(
+    initialDraft.selectedFrameworkId || frameworks[0]?.id || 'soc2'
+  );
+  const [searchQuery, setSearchQueryState] = useState<string>(initialDraft.searchQuery || '');
   const [evidenceDownloaded, setEvidenceDownloaded] = useState(false);
+
+  const selectedFramework =
+    frameworks.find((f) => f.id === selectedFrameworkId) || frameworks[0] || initialFrameworks[0];
+
+  const persistComplianceUi = (fwId: string, query: string, syncServer = true) => {
+    const payload = { selectedFrameworkId: fwId, searchQuery: query };
+    try {
+      localStorage.setItem('skyguard_compliance_center', JSON.stringify(payload));
+    } catch {
+      // ignore storage errors
+    }
+    if (syncServer) {
+      skyguardApi.saveWorkspaceUiState({ complianceState: payload }).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    let mounted = true;
+    skyguardApi
+      .getWorkspaceUiState()
+      .then((res) => {
+        if (!mounted) return;
+        const saved = res?.workspaceUiState?.complianceState;
+        if (saved && typeof saved === 'object') {
+          if (typeof saved.selectedFrameworkId === 'string') setSelectedFrameworkId(saved.selectedFrameworkId);
+          if (typeof saved.searchQuery === 'string') setSearchQueryState(saved.searchQuery);
+          persistComplianceUi(
+            saved.selectedFrameworkId || selectedFrameworkId,
+            saved.searchQuery ?? searchQuery,
+            false
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const handleSelectFramework = (fw: ComplianceFramework) => {
+    setSelectedFrameworkId(fw.id);
+    persistComplianceUi(fw.id, searchQuery);
+  };
+
+  const setSearchQuery = (q: string) => {
+    setSearchQueryState(q);
+    persistComplianceUi(selectedFrameworkId, q);
+  };
 
   const filteredControls = selectedFramework.controls.filter(
     (c) =>
@@ -93,7 +158,7 @@ export default function ComplianceCenter() {
           return (
             <button
               key={fw.id}
-              onClick={() => setSelectedFramework(fw)}
+              onClick={() => handleSelectFramework(fw)}
               className={`p-5 rounded-2xl border text-left transition-all cursor-pointer shadow-sm ${
                 isSelected
                   ? 'bg-blue-50/50 border-blue-500 ring-1 ring-blue-500'

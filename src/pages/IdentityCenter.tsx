@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   Users, 
   ShieldCheck, 
@@ -20,12 +20,62 @@ import {
 import { useAuth } from '../hooks/useAuth';
 import { useWorkspace } from '../hooks/useWorkspace';
 import { UserSession, UserRole, WorkspaceUser } from '../types';
+import { skyguardApi } from '../services/skyguardApi';
+
+const DEFAULT_SESSIONS: UserSession[] = [
+  {
+    id: 'sess_9910',
+    device: 'MacBook Pro 16" (Apple M3 Max)',
+    browser: 'Chrome 128 / macOS 15.0',
+    ipAddress: '192.88.99.12 (Zero-Trust Quarantined)',
+    location: 'Tel Aviv, IL',
+    lastActive: 'Just now (Active)',
+    isCurrent: true,
+    trustedStatus: 'Hardware Enclave',
+  },
+  {
+    id: 'sess_9908',
+    device: 'ThinkPad X1 Carbon (Linux Fedora 40)',
+    browser: 'Firefox Developer 129',
+    ipAddress: '10.200.1.44 (Staging WireGuard)',
+    location: 'Frankfurt, DE',
+    lastActive: '24 mins ago',
+    isCurrent: false,
+    trustedStatus: 'WebAuthn Bound',
+  },
+  {
+    id: 'sess_9904',
+    device: 'iPhone 15 Pro (iOS 18.0)',
+    browser: 'SkyGuard Mobile Authenticator',
+    ipAddress: '172.56.21.90',
+    location: 'New York, US',
+    lastActive: '3 hours ago',
+    isCurrent: false,
+    trustedStatus: 'Standard Session',
+  },
+];
+
+function readIdentityDraft(): {
+  activeTab?: 'users' | 'roles' | 'mfa' | 'sessions';
+  sessions?: UserSession[];
+} {
+  try {
+    const raw = localStorage.getItem('skyguard_identity_center');
+    if (raw) return JSON.parse(raw);
+  } catch {
+    // ignore storage errors
+  }
+  return {};
+}
 
 export default function IdentityCenter() {
   const { user } = useAuth();
   const { activeWorkspace, addUserToWorkspace, logAuditEvent } = useWorkspace();
 
-  const [activeTab, setActiveTab] = useState<'users' | 'roles' | 'mfa' | 'sessions'>('users');
+  const initialDraft = readIdentityDraft();
+  const [activeTab, setActiveTabState] = useState<'users' | 'roles' | 'mfa' | 'sessions'>(
+    initialDraft.activeTab || 'users'
+  );
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [notification, setNotification] = useState<string | null>(null);
 
@@ -35,39 +85,54 @@ export default function IdentityCenter() {
   const [newRole, setNewRole] = useState<WorkspaceUser['role']>('analyst');
   const [newTitle, setNewTitle] = useState('');
 
-  // Active sessions mock list
-  const [sessions, setSessions] = useState<UserSession[]>([
-    {
-      id: 'sess_9910',
-      device: 'MacBook Pro 16" (Apple M3 Max)',
-      browser: 'Chrome 128 / macOS 15.0',
-      ipAddress: '192.88.99.12 (Zero-Trust Quarantined)',
-      location: 'Tel Aviv, IL',
-      lastActive: 'Just now (Active)',
-      isCurrent: true,
-      trustedStatus: 'Hardware Enclave',
-    },
-    {
-      id: 'sess_9908',
-      device: 'ThinkPad X1 Carbon (Linux Fedora 40)',
-      browser: 'Firefox Developer 129',
-      ipAddress: '10.200.1.44 (Staging WireGuard)',
-      location: 'Frankfurt, DE',
-      lastActive: '24 mins ago',
-      isCurrent: false,
-      trustedStatus: 'WebAuthn Bound',
-    },
-    {
-      id: 'sess_9904',
-      device: 'iPhone 15 Pro (iOS 18.0)',
-      browser: 'SkyGuard Mobile Authenticator',
-      ipAddress: '172.56.21.90',
-      location: 'New York, US',
-      lastActive: '3 hours ago',
-      isCurrent: false,
-      trustedStatus: 'Standard Session',
-    },
-  ]);
+  // Active sessions list
+  const [sessions, setSessions] = useState<UserSession[]>(
+    Array.isArray(initialDraft.sessions) ? initialDraft.sessions : DEFAULT_SESSIONS
+  );
+
+  const persistIdentityState = (
+    nextTab: 'users' | 'roles' | 'mfa' | 'sessions',
+    nextSessions: UserSession[],
+    syncServer = true
+  ) => {
+    const payload = { activeTab: nextTab, sessions: nextSessions };
+    try {
+      localStorage.setItem('skyguard_identity_center', JSON.stringify(payload));
+    } catch {
+      // ignore storage errors
+    }
+    if (syncServer) {
+      skyguardApi.saveWorkspaceUiState({ identityState: payload }).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    let mounted = true;
+    skyguardApi
+      .getWorkspaceUiState()
+      .then((res) => {
+        if (!mounted) return;
+        const saved = res?.workspaceUiState?.identityState;
+        if (saved && typeof saved === 'object') {
+          if (saved.activeTab) setActiveTabState(saved.activeTab);
+          if (Array.isArray(saved.sessions)) setSessions(saved.sessions);
+          persistIdentityState(
+            saved.activeTab || activeTab,
+            Array.isArray(saved.sessions) ? saved.sessions : sessions,
+            false
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const setActiveTab = (nextTab: 'users' | 'roles' | 'mfa' | 'sessions') => {
+    setActiveTabState(nextTab);
+    persistIdentityState(nextTab, sessions);
+  };
 
   const notify = (msg: string) => {
     setNotification(msg);
@@ -95,7 +160,11 @@ export default function IdentityCenter() {
   };
 
   const handleRevokeSession = (sessionId: string) => {
-    setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+    setSessions((prev) => {
+      const next = prev.filter((s) => s.id !== sessionId);
+      persistIdentityState(activeTab, next);
+      return next;
+    });
     logAuditEvent({
       action: 'SESSION_REVOKED',
       entity: 'session',

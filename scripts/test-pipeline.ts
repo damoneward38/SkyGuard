@@ -297,8 +297,11 @@ assertTest('Disk persistence, bearer session validation, and cross-screen vault 
   }
 });
 
-// 12. Verify Business Protection Intelligence, Server-Side Gemini SDK, Gmail OAuth & Multer Ingestion
-assertTest('SkyGuard Business Protection Intelligence, server-side Gemini AI, Gmail OAuth, and /api/skyguard/* routes are wired', () => {
+// 12. Verify Business Protection Intelligence, Server-Side Gemini SDK, Deep Parsers & Multer Ingestion
+assertTest('SkyGuard Business Protection Intelligence, deep parsers, server-side Gemini AI, Gmail OAuth, and /api/skyguard/* routes are wired', () => {
+  if (!fs.existsSync('src/data/features.ts')) {
+    throw new Error('src/data/features.ts is missing');
+  }
   const serverCode = fs.readFileSync('server.ts', 'utf-8');
   const appCode = fs.readFileSync('src/App.tsx', 'utf-8');
   const layoutCode = fs.readFileSync('src/components/AppLayout.tsx', 'utf-8');
@@ -310,22 +313,63 @@ assertTest('SkyGuard Business Protection Intelligence, server-side Gemini AI, Gm
     '/api/skyguard/integrations',
     '/api/skyguard/security/findings',
     '/api/skyguard/assistant/chat',
+    '/api/skyguard/assistant/messages',
+    '/api/skyguard/workspace-state',
+    '/api/skyguard/files',
     '/api/skyguard/files/analyze',
     '/api/skyguard/email/sync-gmail',
     '/api/skyguard/email/analyze',
     '/api/skyguard/application/inventory',
     '/api/skyguard/pipelines',
+    '/api/skyguard/pipelines/runs',
+    '/api/skyguard/pipelines/:id/execute',
+    '/api/skyguard/pipelines/runs/:runId/approve',
+    '/api/skyguard/pipelines/runs/:runId/rollback',
+    '/api/skyguard/audit',
+    '/api/skyguard/knowledge/search',
+    '/api/skyguard/events',
+    '/api/skyguard/backup/export',
   ];
   for (const route of expectedSkyguardRoutes) {
     if (!serverCode.includes(route)) {
       throw new Error(`server.ts missing route: ${route}`);
     }
   }
-  if (!serverCode.includes('@google/genai') || !serverCode.includes('gemini-4-hydrogen') || !serverCode.includes('multer')) {
-    throw new Error('server.ts missing @google/genai, gemini-4-hydrogen, or multer integration');
+  if (
+    !serverCode.includes('@google/genai') ||
+    !serverCode.includes('gemini-4-hydrogen') ||
+    !serverCode.includes('multer') ||
+    !serverCode.includes('pdf-parse') ||
+    !serverCode.includes('mammoth') ||
+    !serverCode.includes('jszip') ||
+    !serverCode.includes("app.post('/api/skyguard/security/findings'") ||
+    !serverCode.includes('analysisSummary') ||
+    !serverCode.includes('workspaceUiState')
+  ) {
+    throw new Error('server.ts missing @google/genai, deep parsers (pdf-parse/mammoth/jszip), multer, persistent file analysis metadata, or workspaceUiState persistence');
   }
-  if (intelCode.includes("from '@google/genai'") || intelCode.includes('from "@google/genai"') || intelCode.includes('process.env.GEMINI_API_KEY') || intelCode.includes('window.alert(')) {
+  if (
+    intelCode.includes("from '@google/genai'") ||
+    intelCode.includes('from "@google/genai"') ||
+    intelCode.includes('process.env.GEMINI_API_KEY') ||
+    intelCode.includes('window.alert(')
+  ) {
     throw new Error('SkyGuardIntelligence.tsx must never import @google/genai, reference process.env.GEMINI_API_KEY, or call window.alert');
+  }
+  if (
+    !intelCode.includes('executePipeline') ||
+    !intelCode.includes('approvePipelineRun') ||
+    !intelCode.includes('rollbackPipelineRun') ||
+    !intelCode.includes('handleCreateFinding') ||
+    !intelCode.includes('runKnowledgeSearch') ||
+    !intelCode.includes('refreshAuditLogs') ||
+    !intelCode.includes('downloadRecoverySnapshot') ||
+    !intelCode.includes('refreshWorkspaceState') ||
+    !intelCode.includes('refreshAssistantMessages') ||
+    !intelCode.includes('handleDownloadFile') ||
+    !intelCode.includes('handleRescanFile')
+  ) {
+    throw new Error('SkyGuardIntelligence.tsx missing pipeline execution/approval/rollback, finding creation, knowledge search, audit viewer, backup export, or persistent file/workspace wiring');
   }
   if (!appCode.includes('path="command"') || !appCode.includes('path="intelligence"') || !layoutCode.includes('/app/command')) {
     throw new Error('SkyGuardIntelligence routes or sidebar navigation link missing');

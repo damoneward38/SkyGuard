@@ -290,4 +290,15 @@ export const skyguardApi = {
     apiRequest<any>('/api/health', {
       method: 'GET',
     }),
+
+  getWorkspaceUiState: () =>
+    apiRequest<{ success: boolean; workspaceUiState: Record<string, any> }>('/api/skyguard/workspace-state', {
+      method: 'GET',
+    }),
+
+  saveWorkspaceUiState: (patch: Record<string, any>) =>
+    apiRequest<{ success: boolean; workspaceUiState: Record<string, any> }>('/api/skyguard/workspace-state', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
 };

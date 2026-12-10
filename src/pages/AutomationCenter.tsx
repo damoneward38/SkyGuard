@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   Cpu, 
   Workflow, 
@@ -21,64 +21,85 @@ import {
 } from 'lucide-react';
 import { useWorkspace } from '../hooks/useWorkspace';
 import { AutomationRule } from '../types';
-import { authFetch } from '../services/skyguardApi';
+import { authFetch, skyguardApi } from '../services/skyguardApi';
+
+const DEFAULT_RULES: AutomationRule[] = [
+  {
+    id: 'rule_001',
+    name: 'Automated DDOS Rate-Limiting & Quarantining',
+    description: 'Trigger instant IP isolation if requests exceed 5,000 req/sec from a single ASN.',
+    trigger: 'Telemetry Anomaly Rate > 5,000/sec',
+    condition: 'Target Apex is Production & Geo != Whitelist',
+    action: 'Issue Cloudflare / WAF drop rule + Alert Slack SOC',
+    enabled: true,
+    lastTriggered: '14 mins ago',
+    executionCount: 142,
+  },
+  {
+    id: 'rule_002',
+    name: 'Critical CVE Auto-Patching Workflow',
+    description: 'Automatically isolate workloads exhibiting CVSS >= 9.0 vulnerabilities.',
+    trigger: 'Vulnerability Scan Complete',
+    condition: 'CVSS Score >= 9.0',
+    action: 'Rotate TLS certs & isolate container subnet',
+    enabled: true,
+    lastTriggered: '2 hours ago',
+    executionCount: 18,
+  },
+  {
+    id: 'rule_003',
+    name: 'GDPR DSAR Deletion Verification Trigger',
+    description: 'Cryptographically wipe user records across all databases upon signed DSAR authorization.',
+    trigger: 'DSAR Request Signed & Verified',
+    condition: 'Jurisdiction == EU / UK',
+    action: 'Execute automated multi-cluster shredder & export SHA-256 evidence',
+    enabled: true,
+    lastTriggered: 'Yesterday',
+    executionCount: 57,
+  },
+  {
+    id: 'rule_004',
+    name: 'Unusual Geo-Login Step-Up MFA Challenge',
+    description: 'Prompt hardware FIDO2 re-auth when access originated from new country.',
+    trigger: 'User Authentication Attempt',
+    condition: 'IP Geo Distance > 1,500km from last session',
+    action: 'Revoke active session token and force biometric passkey',
+    enabled: false,
+    lastTriggered: '3 days ago',
+    executionCount: 4,
+  },
+];
+
+function readAutomationDraft<T>(fallback: T): T {
+  try {
+    const raw = localStorage.getItem('skyguard_automation_center');
+    if (raw) return JSON.parse(raw) as T;
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
+}
 
 export default function AutomationCenter() {
   const { activeWorkspace, logAuditEvent } = useWorkspace();
+  const initialSaved = readAutomationDraft<{
+    activeTab?: 'rules' | 'workflows' | 'notifications' | 'integrations';
+    rules?: AutomationRule[];
+    webhookResult?: any | null;
+  }>({});
 
-  const [activeTab, setActiveTab] = useState<'rules' | 'workflows' | 'notifications' | 'integrations'>('rules');
+  const [activeTab, setActiveTabState] = useState<'rules' | 'workflows' | 'notifications' | 'integrations'>(
+    initialSaved.activeTab || 'rules'
+  );
   const [notification, setNotification] = useState<string | null>(null);
 
   // Automation Rules state
-  const [rules, setRules] = useState<AutomationRule[]>([
-    {
-      id: 'rule_001',
-      name: 'Automated DDOS Rate-Limiting & Quarantining',
-      description: 'Trigger instant IP isolation if requests exceed 5,000 req/sec from a single ASN.',
-      trigger: 'Telemetry Anomaly Rate > 5,000/sec',
-      condition: 'Target Apex is Production & Geo != Whitelist',
-      action: 'Issue Cloudflare / WAF drop rule + Alert Slack SOC',
-      enabled: true,
-      lastTriggered: '14 mins ago',
-      executionCount: 142,
-    },
-    {
-      id: 'rule_002',
-      name: 'Critical CVE Auto-Patching Workflow',
-      description: 'Automatically isolate workloads exhibiting CVSS >= 9.0 vulnerabilities.',
-      trigger: 'Vulnerability Scan Complete',
-      condition: 'CVSS Score >= 9.0',
-      action: 'Rotate TLS certs & isolate container subnet',
-      enabled: true,
-      lastTriggered: '2 hours ago',
-      executionCount: 18,
-    },
-    {
-      id: 'rule_003',
-      name: 'GDPR DSAR Deletion Verification Trigger',
-      description: 'Cryptographically wipe user records across all databases upon signed DSAR authorization.',
-      trigger: 'DSAR Request Signed & Verified',
-      condition: 'Jurisdiction == EU / UK',
-      action: 'Execute automated multi-cluster shredder & export SHA-256 evidence',
-      enabled: true,
-      lastTriggered: 'Yesterday',
-      executionCount: 57,
-    },
-    {
-      id: 'rule_004',
-      name: 'Unusual Geo-Login Step-Up MFA Challenge',
-      description: 'Prompt hardware FIDO2 re-auth when access originated from new country.',
-      trigger: 'User Authentication Attempt',
-      condition: 'IP Geo Distance > 1,500km from last session',
-      action: 'Revoke active session token and force biometric passkey',
-      enabled: false,
-      lastTriggered: '3 days ago',
-      executionCount: 4,
-    },
-  ]);
+  const [rules, setRules] = useState<AutomationRule[]>(
+    Array.isArray(initialSaved.rules) && initialSaved.rules.length > 0 ? initialSaved.rules : DEFAULT_RULES
+  );
 
   // Workflows
-  const [workflows, setWorkflows] = useState([
+  const [workflows] = useState([
     {
       id: 'wf_ransomware_containment',
       name: 'Level-1 Ransomware Containment Playbook',
@@ -103,7 +124,7 @@ export default function AutomationCenter() {
   ]);
 
   // Notification Channels
-  const [channels, setChannels] = useState([
+  const [channels] = useState([
     { id: 'chan_slack', name: 'Slack #soc-critical-alerts', type: 'Webhook', status: 'Connected', events: 'Critical & High' },
     { id: 'chan_pagerduty', name: 'PagerDuty On-Call Rotation', type: 'API Key', status: 'Connected', events: 'P1 Incidents' },
     { id: 'chan_email', name: 'SecOps Executive Email Digest', type: 'SMTP', status: 'Active', events: 'Daily Posture Summary' },
@@ -113,7 +134,54 @@ export default function AutomationCenter() {
   // Real Webhook Dispatch Testing State
   const [isTestingWebhook, setIsTestingWebhook] = useState(false);
   const [testingChannelId, setTestingChannelId] = useState<string | null>(null);
-  const [webhookResult, setWebhookResult] = useState<any | null>(null);
+  const [webhookResult, setWebhookResult] = useState<any | null>(initialSaved.webhookResult || null);
+
+  const persistAutomationState = (
+    nextTab: 'rules' | 'workflows' | 'notifications' | 'integrations',
+    nextRules: AutomationRule[],
+    nextWebhookResult: any | null,
+    syncServer = true
+  ) => {
+    const payload = { activeTab: nextTab, rules: nextRules, webhookResult: nextWebhookResult };
+    try {
+      localStorage.setItem('skyguard_automation_center', JSON.stringify(payload));
+    } catch {
+      // ignore storage quota failure
+    }
+    if (syncServer) {
+      skyguardApi.saveWorkspaceUiState({ automationState: payload }).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    let mounted = true;
+    skyguardApi
+      .getWorkspaceUiState()
+      .then((res) => {
+        if (!mounted) return;
+        const saved = res?.workspaceUiState?.automationState;
+        if (saved && typeof saved === 'object') {
+          if (saved.activeTab) setActiveTabState(saved.activeTab);
+          if (Array.isArray(saved.rules) && saved.rules.length > 0) setRules(saved.rules);
+          if (saved.webhookResult !== undefined) setWebhookResult(saved.webhookResult);
+          persistAutomationState(
+            saved.activeTab || activeTab,
+            Array.isArray(saved.rules) && saved.rules.length > 0 ? saved.rules : rules,
+            saved.webhookResult ?? webhookResult,
+            false
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const setActiveTab = (nextTab: 'rules' | 'workflows' | 'notifications' | 'integrations') => {
+    setActiveTabState(nextTab);
+    persistAutomationState(nextTab, rules, webhookResult);
+  };
 
   const handleTestWebhook = async (channelId: string, channelName: string) => {
     setIsTestingWebhook(true);
@@ -134,7 +202,9 @@ export default function AutomationCenter() {
       });
       const data = await res.json();
       if (data.success) {
-        setWebhookResult({ ...data, channelName });
+        const nextWebhook = { ...data, channelName };
+        setWebhookResult(nextWebhook);
+        persistAutomationState(activeTab, rules, nextWebhook);
         notify(`Live webhook dispatched to [${channelName}]: HTTP ${data.httpStatus} (${data.durationMs}ms)`);
         logAuditEvent({
           action: 'WEBHOOK_DISPATCH_TESTED',
@@ -157,8 +227,8 @@ export default function AutomationCenter() {
   };
 
   const toggleRule = (ruleId: string) => {
-    setRules((prev) =>
-      prev.map((r) => {
+    setRules((prev) => {
+      const next = prev.map((r) => {
         if (r.id === ruleId) {
           const updated = !r.enabled;
           logAuditEvent({
@@ -170,15 +240,21 @@ export default function AutomationCenter() {
           return { ...r, enabled: updated };
         }
         return r;
-      })
-    );
-    notify('Automation rule status updated.');
+      });
+      persistAutomationState(activeTab, next, webhookResult);
+      return next;
+    });
+    notify('Automation rule status updated and saved.');
   };
 
   const executeRuleManually = (rule: AutomationRule) => {
-    setRules((prev) =>
-      prev.map((r) => (r.id === rule.id ? { ...r, executionCount: r.executionCount + 1, lastTriggered: 'Just now' } : r))
-    );
+    setRules((prev) => {
+      const next = prev.map((r) =>
+        r.id === rule.id ? { ...r, executionCount: r.executionCount + 1, lastTriggered: 'Just now' } : r
+      );
+      persistAutomationState(activeTab, next, webhookResult);
+      return next;
+    });
     logAuditEvent({
       action: 'AUTOMATION_RULE_EXECUTED_MANUAL',
       entity: 'automation_rule',

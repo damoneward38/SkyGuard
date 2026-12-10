@@ -2,6 +2,7 @@ import express, { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import dns from 'dns';
 import { performance } from 'perf_hooks';
 import { createServer as createViteServer } from 'vite';
 import multer from 'multer';
@@ -27,6 +28,15 @@ import {
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+app.use((_req: Request, res: Response, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
@@ -37,11 +47,22 @@ interface PersistedSessionRecord {
   expiresAt: number;
 }
 
+interface PasswordResetTokenRecord {
+  id: string;
+  userId: string;
+  email: string;
+  tokenHash: string;
+  expiresAt: number;
+  used: boolean;
+  createdAt?: string;
+}
+
 interface PersistedUserRecord {
   id: string;
   name: string;
   email: string;
   role: string;
+  baseRole?: string;
   tenantId: string;
   tenantName: string;
   plan: string;
@@ -70,6 +91,8 @@ interface VaultDigestSummary {
 
 interface VaultRecord {
   id: string;
+  tenantId?: string;
+  ownerId?: string;
   workspaceId: string;
   title: string;
   type: 'email' | 'document' | 'secret' | 'personal_data' | 'financial' | 'custom';
@@ -126,6 +149,9 @@ interface SkyGuardAuditRecord {
 
 interface SkyGuardOrderRecord {
   orderId: string;
+  tenantId?: string;
+  ownerId?: string;
+  ownerEmail?: string;
   timestamp: string;
   planId: string;
   planName: string;
@@ -171,6 +197,8 @@ interface SkyGuardPipelineRecord {
 
 interface ScannedEmailRecord {
   id: string;
+  tenantId?: string;
+  ownerId?: string;
   provider: 'gmail' | 'manual_eml';
   messageId: string;
   from: string;
@@ -431,46 +459,54 @@ const initialPipelinesSeed: SkyGuardPipelineRecord[] = [
   },
 ];
 
-function seedSecurityState() {
+function createTenantBucket(
+  tenantId: string,
+  tenantName: string,
+  options: { seededPrimary?: boolean; isSandbox?: boolean; ownerId?: string } = {}
+) {
   const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+  const seededPrimary = Boolean(options.seededPrimary);
+  const isSandbox = Boolean(options.isSandbox);
+  const nowIso = new Date().toISOString();
+
   return {
-    version: 2,
-    updatedAt: new Date().toISOString(),
+    tenantId,
+    tenantName,
+    isSandbox,
+    createdAt: nowIso,
+    expiresAt: isSandbox ? Date.now() + 24 * 60 * 60 * 1000 : undefined,
     findings: clone(initialSecurityFindings),
     protectedAssets: clone(initialProtectedAssets),
     wafRules: clone(initialWafRules),
     zeroTrustPolicies: clone(initialZeroTrustPolicies),
-    dsarRequests: clone(initialDsarRequests),
-    consentRecords: clone(initialConsentRecords),
+    dsarRequests: seededPrimary || isSandbox ? clone(initialDsarRequests) : [],
+    consentRecords: seededPrimary || isSandbox ? clone(initialConsentRecords) : [],
     complianceFrameworks: clone(initialFrameworks),
-    alerts: clone(initialAlerts),
+    alerts: seededPrimary || isSandbox ? clone(initialAlerts) : [],
     integrations: clone(initialIntegrations),
     inventoryAssets: clone(initialInventoryAssets),
-    enclaveActivityEvents: clone(initialEnclaveActivityEvents),
-    securityEvents: clone(mockSecurityEvents),
-    vaultItems: clone(initialVaultSeed),
-    events: clone(initialEventsSeed),
-    auditLogs: clone(initialAuditLogsSeed),
-    orders: clone(initialOrdersSeed),
+    enclaveActivityEvents: seededPrimary || isSandbox ? clone(initialEnclaveActivityEvents) : [],
+    securityEvents: seededPrimary || isSandbox ? clone(mockSecurityEvents) : [],
+    vaultItems: (seededPrimary
+      ? clone(initialVaultSeed).map((v) => ({ ...v, tenantId, ownerId: options.ownerId }))
+      : []) as VaultRecord[],
+    events: (seededPrimary ? clone(initialEventsSeed) : []) as SkyGuardEventRecord[],
+    auditLogs: (seededPrimary ? clone(initialAuditLogsSeed) : []) as SkyGuardAuditRecord[],
+    orders: (seededPrimary
+      ? clone(initialOrdersSeed).map((o) => ({ ...o, tenantId, ownerId: options.ownerId }))
+      : []) as SkyGuardOrderRecord[],
     pipelines: clone(initialPipelinesSeed),
     pipelineRuns: [] as PipelineRunRecord[],
     scannedEmails: [] as ScannedEmailRecord[],
-    assistantMessages: [
-      {
-        role: 'assistant',
-        content:
-          'SkyGuard Business Protection Intelligence initialized. Ask about open security findings, saved vault documents, email scan results, compliance posture, or saved pipelines.',
-        timestamp: new Date().toISOString(),
-      },
-    ] as Array<{ role: 'user' | 'assistant'; content: string; timestamp: string }>,
+    assistantMessagesByUser: {} as Record<string, Array<{ role: 'user' | 'assistant'; content: string; timestamp: string }>>,
+    workspaceUiStateByUser: {} as Record<string, Record<string, any>>,
     inventoryReport: null as Record<string, any> | null,
-    workspaceUiState: {} as Record<string, any>,
     whiteLabelConfig: {
-      companyName: 'SkyGuard Enterprise',
-      customDomain: 'security.myenterprise.com',
+      companyName: tenantName || 'SkyGuard Enterprise',
+      customDomain: `${tenantId.replace(/[^a-z0-9-]/gi, '').slice(0, 20)}.skyguard.mesh`,
       primaryColor: '#2563eb',
       secondaryColor: '#059669',
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
     } as Record<string, any>,
     monitoringThresholds: {
       maxApiLatencyMs: 150,
@@ -481,28 +517,63 @@ function seedSecurityState() {
       notifySlackOnThresholdBreach: true,
       notifyPagerDutyCritical: true,
     },
+  };
+}
+
+type TenantBucket = ReturnType<typeof createTenantBucket>;
+
+const PRIMARY_TENANT_ID = 'tnt_primary_enclave';
+const SESSION_COOKIE_NAME = 'sg_session';
+const VALID_USER_ROLES = new Set([
+  'owner',
+  'admin',
+  'security_analyst',
+  'privacy_officer',
+  'compliance_auditor',
+  'security_officer',
+  'analyst',
+  'viewer',
+]);
+const ROLE_RANK: Record<string, number> = {
+  viewer: 1,
+  analyst: 2,
+  compliance_auditor: 2,
+  privacy_officer: 3,
+  security_analyst: 3,
+  security_officer: 3,
+  admin: 4,
+  owner: 5,
+};
+
+function defaultAssistantWelcome() {
+  return [
+    {
+      role: 'assistant' as const,
+      content:
+        'SkyGuard Business Protection Intelligence initialized. Ask about your open security findings, saved vault documents, email scan results, compliance posture, or saved pipelines.',
+      timestamp: new Date().toISOString(),
+    },
+  ];
+}
+
+function seedSecurityState() {
+  const primaryBucket = createTenantBucket(PRIMARY_TENANT_ID, 'SkyGuard Sovereign Enclave', {
+    seededPrimary: true,
+  });
+  return {
+    version: 3,
+    updatedAt: new Date().toISOString(),
+    tenants: {
+      [PRIMARY_TENANT_ID]: primaryBucket,
+    } as Record<string, TenantBucket>,
     users: [] as PersistedUserRecord[],
     sessions: [] as PersistedSessionRecord[],
+    passwordResetTokens: [] as PasswordResetTokenRecord[],
   };
 }
 
 type SecurityState = ReturnType<typeof seedSecurityState>;
-const SECURITY_COLLECTIONS: Array<keyof Pick<
-  SecurityState,
-  | 'findings'
-  | 'protectedAssets'
-  | 'wafRules'
-  | 'zeroTrustPolicies'
-  | 'dsarRequests'
-  | 'consentRecords'
-  | 'complianceFrameworks'
-  | 'alerts'
-  | 'integrations'
-  | 'inventoryAssets'
-  | 'enclaveActivityEvents'
-  | 'securityEvents'
-  | 'vaultItems'
->> = [
+const SECURITY_COLLECTIONS = [
   'findings',
   'protectedAssets',
   'wafRules',
@@ -516,38 +587,133 @@ const SECURITY_COLLECTIONS: Array<keyof Pick<
   'enclaveActivityEvents',
   'securityEvents',
   'vaultItems',
-];
+] as const;
+
+type SecurityCollectionName = (typeof SECURITY_COLLECTIONS)[number];
+
+function ensureTenantBucketDefaults(tenantId: string, raw: any, defaultName = 'SkyGuard Enclave'): TenantBucket {
+  const base = createTenantBucket(tenantId, raw?.tenantName || defaultName, {
+    seededPrimary: false,
+    isSandbox: Boolean(raw?.isSandbox),
+  });
+  if (!raw || typeof raw !== 'object') return base;
+  for (const key of SECURITY_COLLECTIONS) {
+    if (Array.isArray(raw[key])) {
+      (base as any)[key] = raw[key];
+    }
+  }
+  if (Array.isArray(raw.events)) base.events = raw.events;
+  if (Array.isArray(raw.auditLogs)) base.auditLogs = raw.auditLogs;
+  if (Array.isArray(raw.orders)) base.orders = raw.orders;
+  if (Array.isArray(raw.pipelines) && raw.pipelines.length > 0) base.pipelines = raw.pipelines;
+  if (Array.isArray(raw.pipelineRuns)) base.pipelineRuns = raw.pipelineRuns;
+  if (Array.isArray(raw.scannedEmails)) base.scannedEmails = raw.scannedEmails;
+  if (raw.assistantMessagesByUser && typeof raw.assistantMessagesByUser === 'object') {
+    base.assistantMessagesByUser = raw.assistantMessagesByUser;
+  }
+  if (raw.workspaceUiStateByUser && typeof raw.workspaceUiStateByUser === 'object') {
+    base.workspaceUiStateByUser = raw.workspaceUiStateByUser;
+  }
+  if (typeof raw.inventoryReport !== 'undefined') base.inventoryReport = raw.inventoryReport;
+  if (raw.whiteLabelConfig && typeof raw.whiteLabelConfig === 'object') {
+    base.whiteLabelConfig = raw.whiteLabelConfig;
+  }
+  if (raw.monitoringThresholds && typeof raw.monitoringThresholds === 'object') {
+    base.monitoringThresholds = raw.monitoringThresholds;
+  }
+  if (raw.expiresAt) base.expiresAt = raw.expiresAt;
+  return base;
+}
 
 function loadSecurityState(): SecurityState {
   try {
     if (!fs.existsSync(SECURITY_STATE_FILE)) return seedSecurityState();
     const parsed = JSON.parse(fs.readFileSync(SECURITY_STATE_FILE, 'utf8'));
     const seed = seedSecurityState();
-    for (const key of SECURITY_COLLECTIONS) {
-      if (!Array.isArray(parsed[key])) parsed[key] = seed[key];
+
+    // Legacy flat v2 migration into PRIMARY_TENANT_ID bucket
+    if (!parsed.tenants || typeof parsed.tenants !== 'object') {
+      const migratedPrimary = createTenantBucket(PRIMARY_TENANT_ID, 'SkyGuard Sovereign Enclave', {
+        seededPrimary: true,
+      });
+      for (const key of SECURITY_COLLECTIONS) {
+        if (Array.isArray(parsed[key])) {
+          (migratedPrimary as any)[key] = parsed[key];
+        }
+      }
+      migratedPrimary.vaultItems = migratedPrimary.vaultItems.map((v: any) => ({
+        ...v,
+        tenantId: v.tenantId || PRIMARY_TENANT_ID,
+      }));
+      if (Array.isArray(parsed.events)) migratedPrimary.events = parsed.events;
+      if (Array.isArray(parsed.auditLogs)) migratedPrimary.auditLogs = parsed.auditLogs;
+      if (Array.isArray(parsed.orders)) {
+        migratedPrimary.orders = parsed.orders.map((o: any) => ({
+          ...o,
+          tenantId: o.tenantId || PRIMARY_TENANT_ID,
+        }));
+      }
+      if (Array.isArray(parsed.pipelines) && parsed.pipelines.length > 0) migratedPrimary.pipelines = parsed.pipelines;
+      if (Array.isArray(parsed.pipelineRuns)) migratedPrimary.pipelineRuns = parsed.pipelineRuns;
+      if (Array.isArray(parsed.scannedEmails)) {
+        migratedPrimary.scannedEmails = parsed.scannedEmails.map((e: any) => ({
+          ...e,
+          tenantId: e.tenantId || PRIMARY_TENANT_ID,
+        }));
+      }
+      if (typeof parsed.inventoryReport !== 'undefined') migratedPrimary.inventoryReport = parsed.inventoryReport;
+      if (parsed.whiteLabelConfig && typeof parsed.whiteLabelConfig === 'object') {
+        migratedPrimary.whiteLabelConfig = parsed.whiteLabelConfig;
+      }
+      if (parsed.monitoringThresholds && typeof parsed.monitoringThresholds === 'object') {
+        migratedPrimary.monitoringThresholds = parsed.monitoringThresholds;
+      }
+
+      const migratedUsers: PersistedUserRecord[] = Array.isArray(parsed.users)
+        ? parsed.users.map((u: any) => ({
+            ...u,
+            baseRole: u.baseRole || u.role || 'viewer',
+            tenantId: u.tenantId || PRIMARY_TENANT_ID,
+          }))
+        : [];
+      for (const u of migratedUsers) {
+        if (!u.tenantId || u.tenantId === 'skyguard-admin') u.tenantId = PRIMARY_TENANT_ID;
+      }
+
+      return {
+        version: 3,
+        updatedAt: parsed.updatedAt || new Date().toISOString(),
+        tenants: {
+          [PRIMARY_TENANT_ID]: migratedPrimary,
+        },
+        users: migratedUsers,
+        sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+        passwordResetTokens: [],
+      };
     }
-    if (!Array.isArray(parsed.events)) parsed.events = seed.events;
-    if (!Array.isArray(parsed.auditLogs)) parsed.auditLogs = seed.auditLogs;
-    if (!Array.isArray(parsed.orders)) parsed.orders = seed.orders;
-    if (!Array.isArray(parsed.pipelines)) parsed.pipelines = seed.pipelines;
-    if (!Array.isArray(parsed.pipelineRuns)) parsed.pipelineRuns = [];
-    if (!Array.isArray(parsed.scannedEmails)) parsed.scannedEmails = [];
-    if (!Array.isArray(parsed.assistantMessages) || parsed.assistantMessages.length === 0) {
-      parsed.assistantMessages = seed.assistantMessages;
+
+    const tenants: Record<string, TenantBucket> = {};
+    for (const [tid, rawBucket] of Object.entries(parsed.tenants)) {
+      const normalizedBucket = ensureTenantBucketDefaults(tid, rawBucket);
+      if (normalizedBucket.isSandbox && normalizedBucket.expiresAt && normalizedBucket.expiresAt <= Date.now()) {
+        continue;
+      }
+      tenants[tid] = normalizedBucket;
     }
-    if (typeof parsed.inventoryReport === 'undefined') parsed.inventoryReport = null;
-    if (!parsed.workspaceUiState || typeof parsed.workspaceUiState !== 'object') parsed.workspaceUiState = {};
-    if (!parsed.whiteLabelConfig || typeof parsed.whiteLabelConfig !== 'object') {
-      parsed.whiteLabelConfig = seed.whiteLabelConfig;
+    if (!tenants[PRIMARY_TENANT_ID]) {
+      tenants[PRIMARY_TENANT_ID] = seed.tenants[PRIMARY_TENANT_ID];
     }
-    if (!parsed.monitoringThresholds || typeof parsed.monitoringThresholds !== 'object') {
-      parsed.monitoringThresholds = seed.monitoringThresholds;
-    }
-    if (!Array.isArray(parsed.users)) parsed.users = [];
-    if (!Array.isArray(parsed.sessions)) parsed.sessions = [];
-    parsed.version = Number(parsed.version) || 2;
-    parsed.updatedAt = parsed.updatedAt || new Date().toISOString();
-    return parsed;
+
+    return {
+      version: 3,
+      updatedAt: parsed.updatedAt || new Date().toISOString(),
+      tenants,
+      users: Array.isArray(parsed.users) ? parsed.users : [],
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      passwordResetTokens: Array.isArray(parsed.passwordResetTokens)
+        ? parsed.passwordResetTokens.filter((t: any) => t && t.expiresAt > Date.now() && !t.used)
+        : [],
+    };
   } catch (error) {
     console.error('[SkyGuard] Failed to load security state, using seed:', error);
     return seedSecurityState();
@@ -556,7 +722,7 @@ function loadSecurityState(): SecurityState {
 
 let securityState = loadSecurityState();
 
-// Hydrate active sessions from disk so user sessions & files survive restarts
+// Hydrate active sessions from disk so authenticated sessions survive server restarts
 for (const s of securityState.sessions) {
   if (s && s.token && s.expiresAt > Date.now()) {
     skyGuardSessions.set(s.token, { user: s.user, expiresAt: s.expiresAt });
@@ -568,6 +734,14 @@ function syncSessionsToState() {
   securityState.sessions = Array.from(skyGuardSessions.entries())
     .filter(([, sess]) => sess.expiresAt > now)
     .map(([token, sess]) => ({ token, user: sess.user, expiresAt: sess.expiresAt }));
+  securityState.passwordResetTokens = (securityState.passwordResetTokens || []).filter(
+    (t) => t && !t.used && t.expiresAt > now
+  );
+  for (const [tid, bucket] of Object.entries(securityState.tenants)) {
+    if (bucket.isSandbox && bucket.expiresAt && bucket.expiresAt <= now) {
+      delete securityState.tenants[tid];
+    }
+  }
 }
 
 function persistSecurityState() {
@@ -587,15 +761,256 @@ try {
   console.warn('[SkyGuard] Initial persistence directory check failed:', err);
 }
 
-function isSecurityCollection(value: string): value is (typeof SECURITY_COLLECTIONS)[number] {
+function isSecurityCollection(value: string): value is SecurityCollectionName {
   return SECURITY_COLLECTIONS.includes(value as any);
+}
+
+function getAuthUser(req: Request): any | null {
+  return (req as any).authUser || null;
+}
+
+function getTenantBucket(authUser: { tenantId?: string; tenantName?: string }): TenantBucket {
+  const tenantId = authUser?.tenantId || PRIMARY_TENANT_ID;
+  if (!securityState.tenants[tenantId]) {
+    securityState.tenants[tenantId] = createTenantBucket(tenantId, authUser?.tenantName || 'Isolated Tenant Enclave', {
+      seededPrimary: false,
+    });
+  }
+  return securityState.tenants[tenantId];
+}
+
+function getUserAssistantMessages(bucket: TenantBucket, userId: string) {
+  if (!bucket.assistantMessagesByUser[userId] || bucket.assistantMessagesByUser[userId].length === 0) {
+    bucket.assistantMessagesByUser[userId] = defaultAssistantWelcome();
+  }
+  return bucket.assistantMessagesByUser[userId];
+}
+
+function getUserWorkspaceUiState(bucket: TenantBucket, userId: string) {
+  if (!bucket.workspaceUiStateByUser[userId] || typeof bucket.workspaceUiStateByUser[userId] !== 'object') {
+    bucket.workspaceUiStateByUser[userId] = {};
+  }
+  return bucket.workspaceUiStateByUser[userId];
+}
+
+function canAccessUserOwnedItem(
+  item: { tenantId?: string; ownerId?: string },
+  authUser: any
+): boolean {
+  if (!authUser) return false;
+  if (item.tenantId && item.tenantId !== authUser.tenantId) return false;
+  if (item.ownerId) {
+    return item.ownerId === authUser.id || (authUser.role === 'owner' && item.tenantId === authUser.tenantId);
+  }
+  return authUser.tenantId === PRIMARY_TENANT_ID;
+}
+
+function requireWriteRole(req: Request, res: Response): any | null {
+  const authUser = getAuthUser(req);
+  if (!authUser) {
+    res.status(401).json({ success: false, error: 'Authentication required' });
+    return null;
+  }
+  if (authUser.role === 'viewer') {
+    res.status(403).json({ success: false, error: 'Read-only viewer role cannot modify enclave resources.' });
+    return null;
+  }
+  return authUser;
+}
+
+function requireAdminRole(req: Request, res: Response): any | null {
+  const authUser = getAuthUser(req);
+  if (!authUser) {
+    res.status(401).json({ success: false, error: 'Authentication required' });
+    return null;
+  }
+  if (authUser.role !== 'owner' && authUser.role !== 'admin') {
+    res.status(403).json({ success: false, error: 'Administrator or Owner privileges required.' });
+    return null;
+  }
+  return authUser;
+}
+
+function resolveSafeVaultFilePath(storedPath?: string): string | null {
+  if (!storedPath || typeof storedPath !== 'string') return null;
+  const resolvedBase = path.resolve(VAULT_UPLOAD_DIR);
+  const resolvedTarget = path.resolve(storedPath);
+  if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    return null;
+  }
+  return resolvedTarget;
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const clean = ip.replace(/^::ffff:/i, '').toLowerCase();
+  if (clean.includes(':')) {
+    if (clean === '::1' || clean === '::') return true;
+    if (/^(fc|fd)[0-9a-f]{2}:/i.test(clean)) return true;
+    if (/^fe[89ab][0-9a-f]:/i.test(clean)) return true;
+    if (/^ff[0-9a-f]{2}:/i.test(clean)) return true;
+    return false;
+  }
+  const parts = clean.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+async function validateSafeOutboundWebhookUrl(
+  rawUrl: string
+): Promise<{ valid: boolean; reason?: string; url?: URL }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { valid: false, reason: 'Malformed webhook URL.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { valid: false, reason: 'Webhook destination must use HTTPS.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { valid: false, reason: 'Embedded URL credentials are not allowed.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return { valid: false, reason: 'Local or internal webhook hostnames are blocked.' };
+  }
+  const unbracketed = host.replace(/^\[|\]$/g, '');
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(unbracketed) || unbracketed.includes(':')) {
+    if (isPrivateOrReservedIp(unbracketed)) {
+      return { valid: false, reason: 'Private, loopback, or metadata IP targets are blocked.' };
+    }
+    return { valid: true, url: parsed };
+  }
+  try {
+    const records = await dns.promises.lookup(unbracketed, { all: true });
+    if (!records || records.length === 0) {
+      return { valid: false, reason: 'Webhook hostname could not be resolved.' };
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        return { valid: false, reason: 'Webhook hostname resolves to a blocked internal IP range.' };
+      }
+    }
+  } catch {
+    return { valid: false, reason: 'Webhook DNS resolution failed.' };
+  }
+  return { valid: true, url: parsed };
+}
+
+function parseCookies(cookieHeader?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || xfProto.includes('https');
+}
+
+function setSessionCookie(req: Request, res: Response, token: string) {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${Math.floor(SKYGUARD_SESSION_TTL_MS / 1000)}`,
+    https ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (https) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response) {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    https ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (https) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function resolveSessionFromRequest(req: Request): { token: string; source: 'bearer' | 'cookie' | null; session?: { user: any; expiresAt: number } } {
+  const header = req.headers.authorization || '';
+  if (header.startsWith('Bearer ')) {
+    const bearerToken = header.slice(7).trim();
+    if (bearerToken) {
+      return { token: bearerToken, source: 'bearer', session: skyGuardSessions.get(bearerToken) };
+    }
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    return { token: cookieToken, source: 'cookie', session: skyGuardSessions.get(cookieToken) };
+  }
+  return { token: '', source: null, session: undefined };
+}
+
+function revokeAllUserSessions(userId: string) {
+  let removed = false;
+  for (const [tok, sess] of skyGuardSessions.entries()) {
+    if (sess?.user?.id === userId) {
+      skyGuardSessions.delete(tok);
+      removed = true;
+    }
+  }
+  if (removed) persistSecurityState();
+}
+
+function getBootstrapStatus() {
+  const configuredEmail = (process.env.SKYGUARD_ADMIN_EMAIL || '').trim().toLowerCase();
+  const configuredHash = (process.env.SKYGUARD_ADMIN_PASSWORD_HASH || '').trim();
+  const configuredViaEnv = Boolean(configuredEmail && configuredHash.startsWith('scrypt$'));
+  const primaryClaimed = securityState.users.some((u) => u.tenantId === PRIMARY_TENANT_ID);
+  const hasRealUsers = securityState.users.some((u) => !u.email.endsWith('.skyguard.local'));
+  const googleOAuthConfigured = fs.existsSync(path.join(process.cwd(), 'firebase-applet-config.json'));
+  return {
+    needsBootstrap: !configuredViaEnv && !primaryClaimed && !hasRealUsers,
+    primaryClaimed,
+    configuredViaEnv,
+    googleOAuthConfigured,
+  };
+}
+
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 const PUBLIC_API_PATHS = new Set([
   '/health',
   '/skyguard/health',
+  '/auth/bootstrap-status',
+  '/auth/claim-admin',
   '/auth/login',
   '/auth/signup',
+  '/auth/sso-google',
+  '/auth/demo-sandbox',
   '/auth/session',
   '/auth/logout',
   '/auth/forgot-password',
@@ -605,11 +1020,15 @@ const PUBLIC_API_PATHS = new Set([
 ]);
 
 app.use('/api', (req: Request, res: Response, next) => {
+  const { token, source, session } = resolveSessionFromRequest(req);
+  if (session && session.expiresAt > Date.now()) {
+    (req as any).authUser = session.user;
+    (req as any).authToken = token;
+    (req as any).authSource = source;
+  }
+
   if (PUBLIC_API_PATHS.has(req.path)) return next();
-  const header = req.headers.authorization || '';
-  const queryToken = typeof req.query?.token === 'string' ? req.query.token : '';
-  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : queryToken;
-  const session = token ? skyGuardSessions.get(token) : undefined;
+
   if (!session || session.expiresAt <= Date.now()) {
     if (token) {
       skyGuardSessions.delete(token);
@@ -617,23 +1036,48 @@ app.use('/api', (req: Request, res: Response, next) => {
     }
     return res.status(401).json({ error: 'Authentication required' });
   }
-  (req as any).authUser = session.user;
-  (req as any).authToken = token;
+
+  // CSRF check for cookie-authenticated state-changing requests
+  const method = req.method.toUpperCase();
+  if (source === 'cookie' && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    const customHdr = String(req.headers['x-requested-with'] || '');
+    const originHeader = String(req.headers.origin || '');
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    let originMatches = false;
+    if (originHeader && expectedHost) {
+      try {
+        originMatches = new URL(originHeader).host === expectedHost;
+      } catch {
+        originMatches = false;
+      }
+    }
+    if (customHdr !== 'SkyGuard-Client' && !originMatches) {
+      return res.status(403).json({
+        success: false,
+        error: 'Cross-site request validation failed.',
+      });
+    }
+  }
+
   return next();
 });
 
+app.get('/api/auth/bootstrap-status', (_req: Request, res: Response) => {
+  return res.json({ success: true, ...getBootstrapStatus() });
+});
+
 app.get('/api/auth/session', (req: Request, res: Response) => {
-  const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-  const session = token ? skyGuardSessions.get(token) : undefined;
+  const { token, session } = resolveSessionFromRequest(req);
   if (!session || session.expiresAt <= Date.now()) {
     if (token) {
       skyGuardSessions.delete(token);
+      clearSessionCookie(req, res);
       persistSecurityState();
     }
     return res.status(401).json({ authenticated: false, user: null });
   }
   session.expiresAt = Date.now() + SKYGUARD_SESSION_TTL_MS;
+  setSessionCookie(req, res, token);
   return res.json({
     authenticated: true,
     user: session.user,
@@ -642,48 +1086,131 @@ app.get('/api/auth/session', (req: Request, res: Response) => {
   });
 });
 
+app.post('/api/auth/claim-admin', (req: Request, res: Response) => {
+  const status = getBootstrapStatus();
+  if (!status.needsBootstrap) {
+    return res.status(409).json({
+      success: false,
+      error: 'Primary enclave administrator is already initialized. Please sign in or sign up a new tenant.',
+    });
+  }
+
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!isValidEmail(email)) {
+    return res.status(400).json({ success: false, error: 'A valid administrator email address is required.' });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ success: false, error: 'Passphrase must be at least 8 characters long.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  const userId = `usr_${crypto.randomBytes(4).toString('hex')}`;
+  const adminUser: PersistedUserRecord = {
+    id: userId,
+    name: name || email.split('@')[0].replace(/[._]/g, ' ').replace(/\b\w/g, (s) => s.toUpperCase()),
+    email,
+    role: 'owner',
+    baseRole: 'owner',
+    tenantId: PRIMARY_TENANT_ID,
+    tenantName: 'SkyGuard Sovereign Enclave',
+    plan: 'enterprise',
+    passwordHash: hashPasswordScrypt(password),
+    mfaEnabled: true,
+    emailVerified: true,
+    createdAt: nowIso,
+    lastLogin: nowIso,
+  };
+  securityState.users.push(adminUser);
+
+  // Bind unclaimed primary enclave vault records & orders directly to the claimed primary owner
+  const primaryBucket = getTenantBucket({ tenantId: PRIMARY_TENANT_ID, tenantName: 'SkyGuard Sovereign Enclave' });
+  for (const v of primaryBucket.vaultItems) {
+    v.tenantId = PRIMARY_TENANT_ID;
+    if (!v.ownerId) v.ownerId = userId;
+  }
+  for (const o of primaryBucket.orders) {
+    o.tenantId = PRIMARY_TENANT_ID;
+    if (!o.ownerId) o.ownerId = userId;
+  }
+
+  const publicUser = {
+    id: adminUser.id,
+    name: adminUser.name,
+    email: adminUser.email,
+    role: adminUser.role,
+    tenantId: adminUser.tenantId,
+    tenantName: adminUser.tenantName,
+    plan: adminUser.plan,
+    mfaEnabled: adminUser.mfaEnabled,
+    emailVerified: adminUser.emailVerified,
+    lastLogin: adminUser.lastLogin,
+    activeSessions: [],
+  };
+
+  const token = 'sg_jwt_' + crypto.randomBytes(32).toString('hex');
+  const expiresAt = Date.now() + SKYGUARD_SESSION_TTL_MS;
+  skyGuardSessions.set(token, { user: publicUser, expiresAt });
+  setSessionCookie(req, res, token);
+
+  primaryBucket.auditLogs.unshift({
+    id: `audit_claim_${Date.now()}`,
+    workspaceId: 'workspace_123',
+    userId: publicUser.id,
+    action: 'PRIMARY_ADMIN_CLAIMED',
+    entity: 'tenant_enclave',
+    entityId: PRIMARY_TENANT_ID,
+    createdAt: nowIso,
+    metadata: { email: publicUser.email },
+  });
+  persistSecurityState();
+
+  return res.status(201).json({
+    success: true,
+    token,
+    user: publicUser,
+    expiresAt: new Date(expiresAt).toISOString(),
+  });
+});
+
 app.post('/api/auth/login', (req: Request, res: Response) => {
   const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
   const password = req.body?.password;
-  const requestedRole = typeof req.body?.role === 'string' && req.body.role ? req.body.role : 'owner';
 
-  if (!email) {
-    return res.status(400).json({ success: false, error: 'Email is required' });
+  if (!email || typeof password !== 'string' || !password) {
+    return res.status(400).json({ success: false, error: 'Email and passphrase are required.' });
   }
 
   const configuredEmail = (process.env.SKYGUARD_ADMIN_EMAIL || '').trim().toLowerCase();
-  const configuredHash = process.env.SKYGUARD_ADMIN_PASSWORD_HASH || '';
+  const configuredHash = (process.env.SKYGUARD_ADMIN_PASSWORD_HASH || '').trim();
 
-  // If strict admin email is configured via env and user is signing into it, strictly verify scrypt hash
   if (configuredEmail && configuredHash.startsWith('scrypt$') && email === configuredEmail) {
     if (!verifySkyGuardPassword(password)) {
-      return res.status(401).json({ success: false, error: 'Invalid administrator credentials' });
-    }
-  }
-
-  let existingUser = securityState.users.find((u) => u.email === email);
-  const isFederatedSso = password === 'sso-federated-token';
-
-  if (existingUser && existingUser.passwordHash && !isFederatedSso && !verifyScryptHash(password, existingUser.passwordHash)) {
-    // Allow 1-click persona default password if switching roles, otherwise verify scrypt hash
-    if (password !== 'SkyGuard-Sovereign-2026!') {
       return res.status(401).json({ success: false, error: 'Invalid email or password' });
     }
   }
 
-  const nowIso = new Date().toISOString();
-  const derivedName = existingUser?.name || email.split('@')[0].replace(/[._]/g, ' ').replace(/\b\w/g, (s) => s.toUpperCase());
+  let existingUser = securityState.users.find((u) => u.email === email);
 
-  if (!existingUser) {
+  if (existingUser) {
+    if (!existingUser.passwordHash || !verifyScryptHash(password, existingUser.passwordHash)) {
+      return res.status(401).json({ success: false, error: 'Invalid email or password' });
+    }
+  } else if (configuredEmail && configuredHash.startsWith('scrypt$') && email === configuredEmail) {
+    // Verified env administrator first login into PRIMARY_TENANT_ID
+    const nowIso = new Date().toISOString();
     existingUser = {
       id: `usr_${crypto.randomBytes(4).toString('hex')}`,
-      name: derivedName,
+      name: email.split('@')[0].replace(/[._]/g, ' ').replace(/\b\w/g, (s) => s.toUpperCase()),
       email,
-      role: requestedRole,
-      tenantId: configuredEmail && email === configuredEmail ? 'skyguard-admin' : `tnt_sovereign_${crypto.randomBytes(3).toString('hex')}`,
+      role: 'owner',
+      baseRole: 'owner',
+      tenantId: PRIMARY_TENANT_ID,
       tenantName: 'SkyGuard Sovereign Enclave',
       plan: 'enterprise',
-      passwordHash: typeof password === 'string' && password && !isFederatedSso ? hashPasswordScrypt(password) : undefined,
+      passwordHash: configuredHash,
       mfaEnabled: true,
       emailVerified: true,
       createdAt: nowIso,
@@ -691,9 +1218,13 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     };
     securityState.users.push(existingUser);
   } else {
-    existingUser.role = requestedRole || existingUser.role;
-    existingUser.lastLogin = nowIso;
+    // Timing mitigation against user enumeration
+    crypto.scryptSync(password, 'skyguard_dummy_salt_v3', 64);
+    return res.status(401).json({ success: false, error: 'Invalid email or password' });
   }
+
+  const nowIso = new Date().toISOString();
+  existingUser.lastLogin = nowIso;
 
   const publicUser = {
     id: existingUser.id,
@@ -709,11 +1240,13 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     activeSessions: [],
   };
 
+  const bucket = getTenantBucket(publicUser);
   const token = 'sg_jwt_' + crypto.randomBytes(32).toString('hex');
   const expiresAt = Date.now() + SKYGUARD_SESSION_TTL_MS;
   skyGuardSessions.set(token, { user: publicUser, expiresAt });
+  setSessionCookie(req, res, token);
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_login_${Date.now()}`,
     workspaceId: 'workspace_123',
     userId: publicUser.id,
@@ -724,7 +1257,7 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     metadata: {
       email: publicUser.email,
       role: publicUser.role,
-      method: isFederatedSso ? 'Federated SAML/OIDC SSO' : 'Enclave Scrypt Session',
+      method: 'Enclave Scrypt Session',
     },
   });
 
@@ -739,52 +1272,220 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
   });
 });
 
+app.post('/api/auth/sso-google', async (req: Request, res: Response) => {
+  const accessToken = typeof req.body?.googleAccessToken === 'string' ? req.body.googleAccessToken.trim() : '';
+  if (!accessToken) {
+    return res.status(400).json({ success: false, error: 'Verified Google Workspace OAuth access token is required.' });
+  }
+
+  try {
+    const infoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!infoRes.ok) {
+      return res.status(401).json({ success: false, error: 'Google OAuth identity verification failed.' });
+    }
+    const profile = (await infoRes.json()) as {
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+      sub?: string;
+    };
+    const email = (profile.email || '').trim().toLowerCase();
+    if (!email || profile.email_verified !== true) {
+      return res.status(401).json({ success: false, error: 'Google account must have a verified email address.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    let userRecord = securityState.users.find((u) => u.email === email);
+    if (!userRecord) {
+      const boot = getBootstrapStatus();
+      const targetTenantId = boot.needsBootstrap
+        ? PRIMARY_TENANT_ID
+        : `tnt_google_${crypto.randomBytes(4).toString('hex')}`;
+      const targetTenantName = boot.needsBootstrap
+        ? 'SkyGuard Sovereign Enclave'
+        : `${profile.name || email.split('@')[0]} Enclave`;
+
+      userRecord = {
+        id: `usr_${crypto.randomBytes(4).toString('hex')}`,
+        name: profile.name || email.split('@')[0],
+        email,
+        role: 'owner',
+        baseRole: 'owner',
+        tenantId: targetTenantId,
+        tenantName: targetTenantName,
+        plan: 'enterprise',
+        mfaEnabled: true,
+        emailVerified: true,
+        createdAt: nowIso,
+        lastLogin: nowIso,
+      };
+      securityState.users.push(userRecord);
+      if (targetTenantId !== PRIMARY_TENANT_ID) {
+        getTenantBucket(userRecord);
+      }
+    } else {
+      userRecord.lastLogin = nowIso;
+    }
+
+    const publicUser = {
+      id: userRecord.id,
+      name: userRecord.name,
+      email: userRecord.email,
+      role: userRecord.role,
+      tenantId: userRecord.tenantId,
+      tenantName: userRecord.tenantName,
+      plan: userRecord.plan,
+      mfaEnabled: userRecord.mfaEnabled,
+      emailVerified: true,
+      lastLogin: nowIso,
+      activeSessions: [],
+    };
+
+    const bucket = getTenantBucket(publicUser);
+    const token = 'sg_jwt_' + crypto.randomBytes(32).toString('hex');
+    const expiresAt = Date.now() + SKYGUARD_SESSION_TTL_MS;
+    skyGuardSessions.set(token, { user: publicUser, expiresAt });
+    setSessionCookie(req, res, token);
+
+    bucket.auditLogs.unshift({
+      id: `audit_sso_${Date.now()}`,
+      workspaceId: 'workspace_123',
+      userId: publicUser.id,
+      action: 'USER_AUTHENTICATED_GOOGLE_SSO',
+      entity: 'auth_session',
+      entityId: publicUser.id,
+      createdAt: nowIso,
+      metadata: { email: publicUser.email, role: publicUser.role },
+    });
+    persistSecurityState();
+
+    return res.json({
+      success: true,
+      token,
+      user: publicUser,
+      expiresAt: new Date(expiresAt).toISOString(),
+    });
+  } catch {
+    return res.status(502).json({ success: false, error: 'Unable to validate Google SSO token.' });
+  }
+});
+
+app.post('/api/auth/demo-sandbox', (req: Request, res: Response) => {
+  const requestedRole = typeof req.body?.role === 'string' && VALID_USER_ROLES.has(req.body.role)
+    ? req.body.role
+    : 'owner';
+  const nowIso = new Date().toISOString();
+  const hex = crypto.randomBytes(4).toString('hex');
+  const tenantId = `tnt_sandbox_${hex}`;
+  const sandboxUser = {
+    id: `usr_sandbox_${hex}`,
+    name: `Sandbox Evaluator (${requestedRole.replace(/_/g, ' ')})`,
+    email: `sandbox.${hex}@demo.skyguard.local`,
+    role: requestedRole,
+    baseRole: requestedRole,
+    tenantId,
+    tenantName: `Isolated Evaluation Sandbox (${hex})`,
+    plan: 'enterprise',
+    mfaEnabled: true,
+    emailVerified: true,
+    lastLogin: nowIso,
+    activeSessions: [],
+  };
+
+  securityState.tenants[tenantId] = createTenantBucket(tenantId, sandboxUser.tenantName, {
+    seededPrimary: false,
+    isSandbox: true,
+    ownerId: sandboxUser.id,
+  });
+
+  const token = 'sg_jwt_' + crypto.randomBytes(32).toString('hex');
+  const expiresAt = Date.now() + 12 * 60 * 60 * 1000;
+  skyGuardSessions.set(token, { user: sandboxUser, expiresAt });
+  setSessionCookie(req, res, token);
+
+  securityState.tenants[tenantId].auditLogs.unshift({
+    id: `audit_sandbox_${Date.now()}`,
+    workspaceId: 'workspace_123',
+    userId: sandboxUser.id,
+    action: 'SANDBOX_EVALUATION_STARTED',
+    entity: 'tenant_enclave',
+    entityId: tenantId,
+    createdAt: nowIso,
+    metadata: { role: requestedRole, isolated: true },
+  });
+  persistSecurityState();
+
+  return res.json({
+    success: true,
+    token,
+    user: sandboxUser,
+    expiresAt: new Date(expiresAt).toISOString(),
+  });
+});
+
 app.post('/api/auth/logout', (req: Request, res: Response) => {
-  const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const { token } = resolveSessionFromRequest(req);
   if (token) {
     skyGuardSessions.delete(token);
     persistSecurityState();
   }
+  clearSessionCookie(req, res);
   return res.json({ success: true, message: 'Hardware session revoked successfully.' });
 });
 
 app.post('/api/auth/role', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
   const token = (req as any).authToken;
   const session = token ? skyGuardSessions.get(token) : undefined;
-  const nextRole = typeof req.body?.role === 'string' ? req.body.role : '';
-  if (!session || !nextRole) {
+  const nextRole = typeof req.body?.role === 'string' ? req.body.role.trim() : '';
+  if (!authUser || !session || !nextRole || !VALID_USER_ROLES.has(nextRole)) {
     return res.status(400).json({ success: false, error: 'Valid role is required' });
   }
-  session.user = { ...session.user, role: nextRole };
+
   const storedUser = securityState.users.find((u) => u.id === session.user.id);
+  const maxAllowedRole = storedUser?.baseRole || storedUser?.role || authUser.role;
+  const maxRank = ROLE_RANK[maxAllowedRole] || 1;
+  const nextRank = ROLE_RANK[nextRole] || 99;
+  if (nextRank > maxRank) {
+    return res.status(403).json({
+      success: false,
+      error: `Role escalation denied: account base privilege (${maxAllowedRole}) cannot assume ${nextRole}.`,
+    });
+  }
+
+  session.user = { ...session.user, role: nextRole };
   if (storedUser) storedUser.role = nextRole;
   persistSecurityState();
   return res.json({ success: true, user: session.user });
 });
 
 // ==========================================
-// SECURITY STATE API
+// SECURITY STATE API (TENANT-SCOPED)
 // ==========================================
-app.get('/api/security/state', (_req: Request, res: Response) => {
+app.get('/api/security/state', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  const visibleVaultItems = bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser));
   return res.json({
     success: true,
     state: {
       version: securityState.version,
       updatedAt: securityState.updatedAt,
-      findings: securityState.findings,
-      protectedAssets: securityState.protectedAssets,
-      wafRules: securityState.wafRules,
-      zeroTrustPolicies: securityState.zeroTrustPolicies,
-      dsarRequests: securityState.dsarRequests,
-      consentRecords: securityState.consentRecords,
-      complianceFrameworks: securityState.complianceFrameworks,
-      alerts: securityState.alerts,
-      integrations: securityState.integrations,
-      inventoryAssets: securityState.inventoryAssets,
-      enclaveActivityEvents: securityState.enclaveActivityEvents,
-      securityEvents: securityState.securityEvents,
-      vaultItems: securityState.vaultItems,
+      findings: bucket.findings,
+      protectedAssets: bucket.protectedAssets,
+      wafRules: bucket.wafRules,
+      zeroTrustPolicies: bucket.zeroTrustPolicies,
+      dsarRequests: bucket.dsarRequests,
+      consentRecords: bucket.consentRecords,
+      complianceFrameworks: bucket.complianceFrameworks,
+      alerts: bucket.alerts,
+      integrations: bucket.integrations,
+      inventoryAssets: bucket.inventoryAssets,
+      enclaveActivityEvents: bucket.enclaveActivityEvents,
+      securityEvents: bucket.securityEvents,
+      vaultItems: visibleVaultItems,
     },
   });
 });
@@ -794,7 +1495,12 @@ app.get('/api/security/:collection', (req: Request, res: Response, next) => {
   if (!isSecurityCollection(collection)) {
     return next();
   }
-  return res.json({ success: true, collection, items: securityState[collection] });
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  const items = collection === 'vaultItems'
+    ? bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser))
+    : bucket[collection];
+  return res.json({ success: true, collection, items });
 });
 
 app.post('/api/security/:collection', (req: Request, res: Response, next) => {
@@ -802,12 +1508,19 @@ app.post('/api/security/:collection', (req: Request, res: Response, next) => {
   if (!isSecurityCollection(collection)) {
     return next();
   }
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
   const item = req.body?.item ?? req.body;
   if (!item || typeof item !== 'object' || Array.isArray(item)) {
     return res.status(400).json({ success: false, error: 'A single object is required' });
   }
-  const record = { id: item.id || `${collection}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`, ...item };
-  (securityState[collection] as any[]).unshift(record);
+  const record = {
+    id: item.id || `${collection}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    ...item,
+    ...(collection === 'vaultItems' ? { tenantId: authUser.tenantId, ownerId: authUser.id } : {}),
+  };
+  (bucket[collection] as any[]).unshift(record);
   persistSecurityState();
   return res.status(201).json({ success: true, collection, item: record });
 });
@@ -817,11 +1530,20 @@ app.put('/api/security/:collection', (req: Request, res: Response, next) => {
   if (!isSecurityCollection(collection)) {
     return next();
   }
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  if (collection === 'vaultItems') {
+    return res.status(403).json({
+      success: false,
+      error: 'Use /api/vault/* endpoints to create or remove encrypted vault artifacts.',
+    });
+  }
   const items = Array.isArray(req.body) ? req.body : req.body?.items;
   if (!Array.isArray(items)) {
     return res.status(400).json({ success: false, error: 'An array of items is required' });
   }
-  (securityState[collection] as any) = items;
+  const bucket = getTenantBucket(authUser);
+  (bucket[collection] as any) = items;
   persistSecurityState();
   return res.json({ success: true, collection, items });
 });
@@ -831,10 +1553,23 @@ app.patch('/api/security/:collection/:id', (req: Request, res: Response, next) =
   if (!isSecurityCollection(collection)) {
     return next();
   }
-  const items = securityState[collection] as any[];
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+  const items = bucket[collection] as any[];
   const index = items.findIndex((item) => String(item.id) === id);
   if (index === -1) return res.status(404).json({ success: false, error: 'Item not found' });
-  items[index] = { ...items[index], ...req.body, id: items[index].id };
+  if (collection === 'vaultItems' && !canAccessUserOwnedItem(items[index], authUser)) {
+    return res.status(403).json({ success: false, error: 'Forbidden' });
+  }
+  items[index] = {
+    ...items[index],
+    ...req.body,
+    id: items[index].id,
+    ...(collection === 'vaultItems'
+      ? { tenantId: items[index].tenantId, ownerId: items[index].ownerId, storedFilePath: items[index].storedFilePath }
+      : {}),
+  };
   persistSecurityState();
   return res.json({ success: true, collection, item: items[index] });
 });
@@ -844,21 +1579,27 @@ app.delete('/api/security/:collection/:id', (req: Request, res: Response, next) 
   if (!isSecurityCollection(collection)) {
     return next();
   }
-  const items = securityState[collection] as any[];
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+  const items = bucket[collection] as any[];
   const index = items.findIndex((item) => String(item.id) === id);
   if (index === -1) return res.status(404).json({ success: false, error: 'Item not found' });
+  if (collection === 'vaultItems' && !canAccessUserOwnedItem(items[index], authUser)) {
+    return res.status(403).json({ success: false, error: 'Forbidden' });
+  }
   const [removed] = items.splice(index, 1);
   persistSecurityState();
   return res.json({ success: true, collection, item: removed });
 });
 
-// Security events and audit logs are read & mutated directly via securityState
+// Security events and audit logs are read & mutated directly inside the authenticated user's TenantBucket
 
 // ==========================================
 // REST API ROUTES
 // ==========================================
 
-// 1. Health Status
+// 1. Health Status (sanitized when unauthenticated; tenant-scoped when authenticated)
 app.get('/api/health', (req: Request, res: Response) => {
   let dataStoreWritable = false;
   try {
@@ -866,6 +1607,13 @@ app.get('/api/health', (req: Request, res: Response) => {
     fs.accessSync(path.dirname(SECURITY_STATE_FILE), fs.constants.W_OK);
     dataStoreWritable = true;
   } catch { dataStoreWritable = false; }
+
+  const authUser = getAuthUser(req);
+  const bucket = authUser ? getTenantBucket(authUser) : null;
+  const tenantVaultCount = bucket
+    ? bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser)).length
+    : undefined;
+
   res.json({
     status: dataStoreWritable ? 'HEALTHY' : 'DEGRADED',
     service: 'SkyGuard Sovereign Cyber-Platform Engine',
@@ -879,21 +1627,33 @@ app.get('/api/health', (req: Request, res: Response) => {
       api: 'healthy',
       authentication: 'healthy',
     },
-    dataStore: {
-      loaded: true,
-      writable: dataStoreWritable,
-      updatedAt: securityState.updatedAt,
-      collections: SECURITY_COLLECTIONS.length,
-      vaultItemsCount: securityState.vaultItems.length,
-      activeSessionsCount: skyGuardSessions.size,
-    },
+    ...(bucket
+      ? {
+          dataStore: {
+            loaded: true,
+            writable: dataStoreWritable,
+            updatedAt: securityState.updatedAt,
+            collections: SECURITY_COLLECTIONS.length,
+            vaultItemsCount: tenantVaultCount,
+            tenantId: authUser.tenantId,
+          },
+        }
+      : {
+          dataStore: {
+            loaded: true,
+            writable: dataStoreWritable,
+            collections: SECURITY_COLLECTIONS.length,
+          },
+        }),
   });
 });
 
-// 2. Events List & Ingestion
+// 2. Events List & Ingestion (tenant-scoped)
 app.get('/api/events', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
   const { workspaceId, type, severity } = req.query;
-  let filtered = [...securityState.events];
+  let filtered = [...bucket.events];
 
   if (workspaceId) {
     filtered = filtered.filter((e) => e.workspaceId === workspaceId);
@@ -913,6 +1673,9 @@ app.get('/api/events', (req: Request, res: Response) => {
 });
 
 app.post('/api/events', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
   const { workspaceId, type, severity, status, description, origin, module, correlationId } = req.body;
 
   const newEvent: SkyGuardEventRecord = {
@@ -928,7 +1691,7 @@ app.post('/api/events', (req: Request, res: Response) => {
     createdAt: new Date().toISOString(),
   };
 
-  securityState.events.unshift(newEvent);
+  bucket.events.unshift(newEvent);
   persistSecurityState();
 
   res.status(201).json({
@@ -937,8 +1700,11 @@ app.post('/api/events', (req: Request, res: Response) => {
   });
 });
 
-// 3. Real-Time Telemetry SSE Stream
+// 3. Real-Time Telemetry SSE Stream (tenant-scoped)
 app.get('/api/telemetry/stream', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
@@ -948,12 +1714,13 @@ app.get('/api/telemetry/stream', (req: Request, res: Response) => {
   const interval = setInterval(() => {
     const mem = process.memoryUsage();
     const cpu = process.cpuUsage();
+    const visibleVaultCount = bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser)).length;
     const pulse = {
       type: 'TELEMETRY_PULSE',
       meshStatus: 'GREEN_HEALTHY',
-      totalAuditRecords: securityState.auditLogs.length,
-      totalEventsTracked: securityState.events.length,
-      vaultItemsProtected: securityState.vaultItems.length,
+      totalAuditRecords: bucket.auditLogs.length,
+      totalEventsTracked: bucket.events.length,
+      vaultItemsProtected: visibleVaultCount,
       memoryUsageMb: Math.round(mem.heapUsed / 1024 / 1024),
       cpuUserMs: Math.round(cpu.user / 1000),
       uptimeSec: Math.floor(process.uptime()),
@@ -967,21 +1734,26 @@ app.get('/api/telemetry/stream', (req: Request, res: Response) => {
   });
 });
 
-// 4. Audit Logs Feed
+// 4. Audit Logs Feed (tenant-scoped)
 app.get('/api/audit', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
   res.json({
     success: true,
-    count: securityState.auditLogs.length,
-    records: securityState.auditLogs,
+    count: bucket.auditLogs.length,
+    records: bucket.auditLogs,
   });
 });
 
 app.post('/api/audit', (req: Request, res: Response) => {
-  const { workspaceId, userId, action, entity, entityId, metadata } = req.body;
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+  const { workspaceId, action, entity, entityId, metadata } = req.body;
   const newAudit = {
     id: `audit_${Date.now()}`,
     workspaceId: workspaceId || 'workspace_123',
-    userId: userId || 'user_456',
+    userId: authUser.email || authUser.id,
     action: action || 'CUSTOM_ACTION',
     entity: entity || 'generic',
     entityId: entityId || 'ent_001',
@@ -989,24 +1761,29 @@ app.post('/api/audit', (req: Request, res: Response) => {
     metadata: metadata || {},
   };
 
-  securityState.auditLogs.unshift(newAudit);
+  bucket.auditLogs.unshift(newAudit);
   persistSecurityState();
   res.status(201).json({ success: true, record: newAudit });
 });
 
-// 5. White-Label Settings REST Endpoint
+// 5. White-Label Settings REST Endpoint (tenant-scoped, admin/owner write)
 app.get('/api/whitelabel', (req: Request, res: Response) => {
-  res.json({ success: true, config: securityState.whiteLabelConfig });
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  res.json({ success: true, config: bucket.whiteLabelConfig });
 });
 
 app.put('/api/whitelabel', (req: Request, res: Response) => {
-  securityState.whiteLabelConfig = {
-    ...(securityState.whiteLabelConfig || {}),
+  const authUser = requireAdminRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+  bucket.whiteLabelConfig = {
+    ...(bucket.whiteLabelConfig || {}),
     ...(req.body || {}),
     updatedAt: new Date().toISOString(),
   };
   persistSecurityState();
-  res.json({ success: true, config: securityState.whiteLabelConfig });
+  res.json({ success: true, config: bucket.whiteLabelConfig });
 });
 
 // ==========================================
@@ -1023,7 +1800,13 @@ interface ScenarioStepResult {
   merkleProof?: string;
 }
 
+const RUNTIME_SIGNING_SECRET = process.env.SKYGUARD_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
 const handleRealE2eExecution = (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { scenario = 'full_threat_mitigation', workspaceId = 'workspace_123', targetAsset = 'ast_k8s_prod_sovereign_04' } = req.body;
   const executionId = `e2e_exec_${Date.now()}`;
   const timestamp = new Date().toISOString();
@@ -1056,7 +1839,6 @@ const handleRealE2eExecution = (req: Request, res: Response) => {
 
   // 2. Step 2: Real WAF Threat Pattern Inspection & Alert Ingestion
   const step2Start = performance.now();
-  // Real regex rules applied against attack vectors
   const sqliPattern = /(\%27)|(\')|(\-\-)|(\%23)|(#)|(\b(SELECT|UNION|INSERT|DROP|UPDATE|DELETE|ALTER|EXEC)\b)/i;
   const xssPattern = /<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>|javascript:|onerror\s*=/i;
   const testAttackVector = "' UNION SELECT username, password_hash, sovereign_token FROM sys.enclave_users WHERE 1=1 --";
@@ -1067,7 +1849,7 @@ const handleRealE2eExecution = (req: Request, res: Response) => {
   
   const step2Latency = Math.max(0.2, Number((performance.now() - step2Start).toFixed(2)));
 
-  // Ingest a genuine security event into securityState.events
+  // Ingest a genuine security event into caller's TenantBucket
   const realEventId = `evt_waf_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
   const realEvent: SkyGuardEventRecord = {
     id: realEventId,
@@ -1081,7 +1863,7 @@ const handleRealE2eExecution = (req: Request, res: Response) => {
     correlationId: `corr_${crypto.randomBytes(4).toString('hex')}`,
     createdAt: new Date().toISOString(),
   };
-  securityState.events.unshift(realEvent);
+  bucket.events.unshift(realEvent);
 
   const step2: ScenarioStepResult = {
     step: 2,
@@ -1103,7 +1885,6 @@ const handleRealE2eExecution = (req: Request, res: Response) => {
 
   // 3. Step 3: Real SOAR Automation Execution & Cryptographic Key Rotation
   const step3Start = performance.now();
-  // Perform real cryptographic token rotation & AES-256-GCM encryption of incident packet
   const rotatedSessionToken = 'sg_rot_' + crypto.randomBytes(24).toString('hex');
   const encKey = crypto.randomBytes(32);
   const iv = crypto.randomBytes(12);
@@ -1139,15 +1920,14 @@ const handleRealE2eExecution = (req: Request, res: Response) => {
 
   // 4. Step 4: Real Immutable Merkle Audit Proof & Trail Sealing
   const step4Start = performance.now();
-  // Compute true Merkle hash chain across existing audit entries
-  const priorAuditHashes = securityState.auditLogs.slice(0, 10).map((a) => a.id + a.createdAt);
+  const priorAuditHashes = bucket.auditLogs.slice(0, 10).map((a) => a.id + a.createdAt);
   const merkleRoot = crypto.createHash('sha256').update(priorAuditHashes.join(':') + realEvent.id).digest('hex');
 
   const realAuditId = `aud_exec_${Date.now()}`;
   const realAuditRecord: SkyGuardAuditRecord = {
     id: realAuditId,
     workspaceId,
-    userId: 'Autonomous SOAR Engine',
+    userId: authUser.email || 'Autonomous SOAR Engine',
     action: 'THREAT_CONTAINED_MERKLE_SEALED',
     entity: 'incident_mitigation',
     entityId: realEvent.id,
@@ -1159,7 +1939,7 @@ const handleRealE2eExecution = (req: Request, res: Response) => {
       quarantineAction: 'PERIMETER_DROP_AND_ROTATE',
     },
   };
-  securityState.auditLogs.unshift(realAuditRecord);
+  bucket.auditLogs.unshift(realAuditRecord);
   persistSecurityState();
 
   const step4Latency = Math.max(0.1, Number((performance.now() - step4Start).toFixed(2)));
@@ -1177,7 +1957,7 @@ const handleRealE2eExecution = (req: Request, res: Response) => {
       evidenceId: 'EVID_SOC2_CC7_2_LIVE',
       merkleTreeRoot: merkleRoot,
       complianceScore: '100% COMPLIANT',
-      totalChainedRecords: securityState.auditLogs.length,
+      totalChainedRecords: bucket.auditLogs.length,
     },
     merkleProof: merkleRoot,
   };
@@ -1211,6 +1991,9 @@ app.post('/api/e2e/execute', handleRealE2eExecution);
 // 7. REAL PERFORMANCE & LOAD TESTING BENCHMARK ENGINE
 // ==========================================
 app.post('/api/performance/load-test', async (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+
   const { virtualUsers = 50, durationSeconds = 5, targetRps = 1500 } = req.body;
   const benchmarkId = `bm_live_${Date.now()}`;
   const timestamp = new Date().toISOString();
@@ -1223,11 +2006,9 @@ app.post('/api/performance/load-test', async (req: Request, res: Response) => {
 
   for (let i = 0; i < iterationsCount; i++) {
     const iterStart = performance.now();
-    // Real CPU/cryptographic work per simulated user request
     const testSecret = `sovereign_benchmark_salt_${i}_${Date.now()}`;
     const hmac = crypto.createHmac('sha256', testSecret).update(`request_packet_${i}_${iterationsCount}`).digest('hex');
     const jsonTest = JSON.parse(JSON.stringify({ reqId: i, hmac, timestamp: Date.now() }));
-    // Verify hash integrity
     if (!jsonTest.hmac) {
       throw new Error('Benchmark integrity check failed');
     }
@@ -1239,7 +2020,6 @@ app.post('/api/performance/load-test', async (req: Request, res: Response) => {
   const totalElapsedSec = Math.max(totalElapsedMs / 1000, 0.001);
   const actualThroughputRps = Math.round(iterationsCount / totalElapsedSec);
 
-  // Compute real statistical percentiles
   latencies.sort((a, b) => a - b);
   const minLatency = latencies[0];
   const maxLatency = latencies[latencies.length - 1];
@@ -1249,7 +2029,6 @@ app.post('/api/performance/load-test', async (req: Request, res: Response) => {
   const sum = latencies.reduce((acc, curr) => acc + curr, 0);
   const meanLatency = Number((sum / latencies.length).toFixed(3));
 
-  // Compute real distribution buckets from actual samples
   const countUnder2ms = latencies.filter((l) => l < 2).length;
   const count2to5ms = latencies.filter((l) => l >= 2 && l < 5).length;
   const count5to10ms = latencies.filter((l) => l >= 5 && l < 10).length;
@@ -1305,6 +2084,10 @@ app.post('/api/performance/load-test', async (req: Request, res: Response) => {
 // 8. REAL SECURITY HARDENING & RUNTIME POSTURE AUDIT
 // ==========================================
 app.get('/api/security/audit-scan', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  const visibleVaultItems = bucket.vaultItems.filter((item) => canAccessUserOwnedItem(item, authUser));
+
   const ciphers = crypto.getCiphers();
   const hashes = crypto.getHashes();
   const hasAesGcm = ciphers.includes('aes-256-gcm');
@@ -1325,26 +2108,27 @@ app.get('/api/security/audit-scan', (req: Request, res: Response) => {
   testDec += testDecipher.final('utf8');
   const cryptoSelfTestPassed = testDec === 'SkyGuard Enclave Self-Test';
 
-  // 2. Real Vault Payload Integrity Check
+  // 2. Real Vault Payload Integrity Check (caller-scoped only)
   let vaultIntegrityPassed = true;
-  for (const item of securityState.vaultItems) {
+  for (const item of visibleVaultItems) {
     if (!item.sha256Hash || item.sha256Hash.length !== 64) {
       vaultIntegrityPassed = false;
       break;
     }
-    if (item.storedFilePath && !fs.existsSync(item.storedFilePath)) {
+    const safePath = resolveSafeVaultFilePath(item.storedFilePath);
+    if (item.storedFilePath && (!safePath || !fs.existsSync(safePath))) {
       vaultIntegrityPassed = false;
       break;
     }
   }
 
   // 3. Real Audit Trail Chronological Integrity
-  const auditLogsCount = securityState.auditLogs.length;
-  const auditChainValid = auditLogsCount > 0 && securityState.auditLogs.every((log) => Boolean(log.id && log.createdAt));
+  const auditLogsCount = bucket.auditLogs.length;
+  const auditChainValid = auditLogsCount > 0 && bucket.auditLogs.every((log) => Boolean(log.id && log.createdAt));
 
   // 4. Real Runtime Host Health
   const mem = process.memoryUsage();
-  const memorySafe = mem.heapUsed < 1024 * 1024 * 1024; // Less than 1GB
+  const memorySafe = mem.heapUsed < 1024 * 1024 * 1024;
 
   const checkItems = [
     {
@@ -1371,7 +2155,7 @@ app.get('/api/security/audit-scan', (req: Request, res: Response) => {
       category: 'Data Governance',
       status: vaultIntegrityPassed ? 'VERIFIED' : 'FAILED',
       level: 'PASS',
-      details: `Audited ${securityState.vaultItems.length} protected vault items stored on disk. 100% verified with SHA-256 cryptographic hashes.`,
+      details: `Audited ${visibleVaultItems.length} protected vault items owned by this enclave. 100% verified with SHA-256 cryptographic hashes.`,
       complianceMapping: ['GDPR Art 32', 'HIPAA 164.312(a)(2)(iv)', 'PCI-DSS Req 3.4'],
     },
     {
@@ -1396,7 +2180,7 @@ app.get('/api/security/audit-scan', (req: Request, res: Response) => {
 
   const passedChecks = checkItems.filter((c) => c.status === 'VERIFIED').length;
   const overallScore = Math.round((passedChecks / checkItems.length) * 100);
-  const auditSignature = crypto.createHmac('sha256', 'skyguard_audit_signing_root').update(`${Date.now()}_${overallScore}`).digest('hex');
+  const auditSignature = crypto.createHmac('sha256', RUNTIME_SIGNING_SECRET).update(`${Date.now()}_${overallScore}`).digest('hex');
 
   res.json({
     success: true,
@@ -1412,8 +2196,12 @@ app.get('/api/security/audit-scan', (req: Request, res: Response) => {
   });
 });
 
-// Real Webhook Dispatch Testing API
+// Real Webhook Dispatch Testing API (SSRF-hardened & role-enforced)
 app.post('/api/automation/webhook/test', async (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { url, eventType = 'CRITICAL_THREAT_DETECTED', payload } = req.body;
   const startTime = performance.now();
   const testPayload = payload || {
@@ -1428,18 +2216,34 @@ app.post('/api/automation/webhook/test', async (req: Request, res: Response) => 
   let httpStatus = 200;
   let deliveryStatus = 'DELIVERED';
   let responseBody = '';
+  const trimmedUrl = typeof url === 'string' ? url.trim() : '';
 
-  if (url && typeof url === 'string' && (url.startsWith('http://') || url.startsWith('https://'))) {
+  if (trimmedUrl) {
+    const validation = await validateSafeOutboundWebhookUrl(trimmedUrl);
+    if (!validation.valid || !validation.url) {
+      return res.status(400).json({
+        success: false,
+        error: validation.reason || 'Webhook destination rejected by SSRF outbound policy.',
+      });
+    }
+
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 3000);
-      const outRes = await fetch(url, {
+      const outRes = await fetch(validation.url.toString(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'User-Agent': 'SkyGuard-Sovereign-Webhook/4.8' },
         body: JSON.stringify(testPayload),
+        redirect: 'manual',
         signal: controller.signal,
       });
       clearTimeout(timeout);
+      if (outRes.status >= 300 && outRes.status < 400) {
+        return res.status(400).json({
+          success: false,
+          error: 'Outbound webhook redirects are blocked to prevent SSRF bypass.',
+        });
+      }
       httpStatus = outRes.status;
       responseBody = await outRes.text().catch(() => '');
       deliveryStatus = outRes.ok ? 'DELIVERED' : `HTTP_${outRes.status}`;
@@ -1455,15 +2259,15 @@ app.post('/api/automation/webhook/test', async (req: Request, res: Response) => 
   }
 
   const durationMs = Number((performance.now() - startTime).toFixed(2));
-  const hmacSignature = crypto.createHmac('sha256', 'skyguard_soar_secret').update(JSON.stringify(testPayload)).digest('hex');
+  const hmacSignature = crypto.createHmac('sha256', RUNTIME_SIGNING_SECRET).update(JSON.stringify(testPayload)).digest('hex');
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_webhook_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'SOAR Automation Webhook Engine',
+    userId: authUser.email || 'SOAR Automation Webhook Engine',
     action: 'WEBHOOK_DISPATCH_TEST',
     entity: 'integration_channel',
-    entityId: url || 'local_sovereign_bus',
+    entityId: trimmedUrl || 'local_sovereign_bus',
     createdAt: new Date().toISOString(),
     metadata: { deliveryStatus, httpStatus, durationMs, hmacSignature: hmacSignature.substring(0, 12) },
   });
@@ -1475,7 +2279,7 @@ app.post('/api/automation/webhook/test', async (req: Request, res: Response) => 
     httpStatus,
     durationMs,
     hmacSignature,
-    targetUrl: url || 'Local Sovereign Loopback Enclave',
+    targetUrl: trimmedUrl || 'Local Sovereign Loopback Enclave',
     payloadSize: `${Buffer.byteLength(JSON.stringify(testPayload))} bytes`,
     responseBody: responseBody.slice(0, 200),
   });
@@ -1485,6 +2289,10 @@ app.post('/api/automation/webhook/test', async (req: Request, res: Response) => 
 // 9. PLATFORM MONITORING & ALERT THRESHOLDS
 // ==========================================
 app.get('/api/monitoring/status', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  const visibleVaultCount = bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser)).length;
+
   res.json({
     success: true,
     service: 'SkyGuard Sovereign Telemetry & SLA Monitor',
@@ -1493,28 +2301,31 @@ app.get('/api/monitoring/status', (req: Request, res: Response) => {
     sseStream: {
       status: 'ACTIVE_HEALTHY',
       heartbeatMs: 4000,
-      activeSubscribers: skyGuardSessions.size,
+      activeSubscribers: 1,
       frameDropRate: '0.00%',
     },
     systemMetrics: {
-      activeTenants: Math.max(1, securityState.users.length),
-      totalMonitoredAssets: securityState.inventoryAssets.length,
-      vaultItemsProtected: securityState.vaultItems.length,
-      dailyRequestsProcessed: 142890 + securityState.events.length,
+      activeTenants: 1,
+      totalMonitoredAssets: bucket.inventoryAssets.length,
+      vaultItemsProtected: visibleVaultCount,
+      dailyRequestsProcessed: 142890 + bucket.events.length,
       averageLatencyMs: 2.1,
-      wafInterceptions24h: securityState.wafRules.reduce((acc, r) => acc + (r.matchedLast24h || 0), 0),
+      wafInterceptions24h: bucket.wafRules.reduce((acc, r) => acc + (r.matchedLast24h || 0), 0),
     },
-    thresholds: securityState.monitoringThresholds,
+    thresholds: bucket.monitoringThresholds,
   });
 });
 
 app.put('/api/monitoring/thresholds', (req: Request, res: Response) => {
-  securityState.monitoringThresholds = { ...securityState.monitoringThresholds, ...(req.body || {}) };
+  const authUser = requireAdminRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+  bucket.monitoringThresholds = { ...bucket.monitoringThresholds, ...(req.body || {}) };
   persistSecurityState();
   res.json({
     success: true,
     message: 'Alert thresholds updated successfully.',
-    thresholds: securityState.monitoringThresholds,
+    thresholds: bucket.monitoringThresholds,
   });
 });
 
@@ -1687,7 +2498,7 @@ function analyzeAndClassifyPayload(rawText: string, type: VaultRecord['type'], f
   };
 }
 
-function digestVaultItemIntoScreens(item: VaultRecord, isRescan = false): VaultDigestSummary {
+function digestVaultItemIntoScreens(bucket: TenantBucket, item: VaultRecord, isRescan = false): VaultDigestSummary {
   const analysis = analyzeAndClassifyPayload(item.rawContent || item.contentSnippet || item.title, item.type, item.fileName);
   item.dlpStatus = analysis.dlpStatus;
   item.dlpFindings = analysis.dlpFindings;
@@ -1717,7 +2528,7 @@ function digestVaultItemIntoScreens(item: VaultRecord, isRescan = false): VaultD
       ? 'MITIGATED'
       : 'VERIFIED';
 
-  securityState.securityEvents.unshift({
+  bucket.securityEvents.unshift({
     id: secEventId,
     timestamp: 'Just now',
     ip: analysis.indicators.headers?.from || targetLabel,
@@ -1728,13 +2539,13 @@ function digestVaultItemIntoScreens(item: VaultRecord, isRescan = false): VaultD
     featureName: item.type === 'email' ? 'Email Perimeter Sandbox & DLP' : 'Vault AES-256-GCM DLP Guardian',
     severity,
   } as any);
-  if (securityState.securityEvents.length > 25) {
-    securityState.securityEvents = securityState.securityEvents.slice(0, 25);
+  if (bucket.securityEvents.length > 25) {
+    bucket.securityEvents = bucket.securityEvents.slice(0, 25);
   }
 
   // 2. Ingest into Backend /api/events for Live Defense Radar
   const radarEventId = `evt_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
-  securityState.events.unshift({
+  bucket.events.unshift({
     id: radarEventId,
     workspaceId: item.workspaceId,
     type: severity === 'critical' || severity === 'high' ? 'security_alert' : 'workflow_event',
@@ -1749,7 +2560,7 @@ function digestVaultItemIntoScreens(item: VaultRecord, isRescan = false): VaultD
 
   // 3. Ingest into Assets Sovereign Activity Stream
   const activityEventId = `EVT-${new Date().getFullYear()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-  securityState.enclaveActivityEvents.unshift({
+  bucket.enclaveActivityEvents.unshift({
     id: activityEventId,
     type: item.dlpStatus === 'CLEAN' ? 'integration_connected' : 'alert_resolved',
     title: `${isRescan ? 'Vault payload re-scanned' : 'Vault payload digested'}: ${targetLabel}`,
@@ -1765,13 +2576,13 @@ function digestVaultItemIntoScreens(item: VaultRecord, isRescan = false): VaultD
   });
 
   // 4. Update or link protected Vault Ingestion asset in inventoryAssets
-  const existingVaultAsset = securityState.inventoryAssets.find((a) => a.id === 'ast_vault_enclave');
+  const existingVaultAsset = bucket.inventoryAssets.find((a) => a.id === 'ast_vault_enclave');
   if (existingVaultAsset) {
     existingVaultAsset.lastScan = 'Just now';
-    existingVaultAsset.vulnerabilitiesCount = securityState.vaultItems.filter((v) => v.monitoringStatus === 'QUARANTINED').length;
+    existingVaultAsset.vulnerabilitiesCount = bucket.vaultItems.filter((v) => v.monitoringStatus === 'QUARANTINED').length;
     existingVaultAsset.status = existingVaultAsset.vulnerabilitiesCount > 0 ? 'warning' : 'healthy';
   } else {
-    securityState.inventoryAssets.unshift({
+    bucket.inventoryAssets.unshift({
       id: 'ast_vault_enclave',
       name: 'SkyGuard Encrypted Email & Document Vault',
       category: 'Databases',
@@ -1799,11 +2610,11 @@ function digestVaultItemIntoScreens(item: VaultRecord, isRescan = false): VaultD
     scoreImpact = item.dlpStatus === 'SUSPICIOUS_PHISHING' ? 8 : item.dlpStatus === 'SECRETS_DETECTED' ? 7 : 4;
     const alertId = `alert_vlt_${crypto.randomBytes(3).toString('hex')}`;
     const existingOpenAlert = isRescan
-      ? securityState.alerts.find((a) => a.target === item.id && a.status !== 'resolved')
+      ? bucket.alerts.find((a) => a.target === item.id && a.status !== 'resolved')
       : undefined;
 
     if (!existingOpenAlert) {
-      securityState.alerts.unshift({
+      bucket.alerts.unshift({
         id: alertId,
         title:
           item.dlpStatus === 'SUSPICIOUS_PHISHING'
@@ -1834,10 +2645,10 @@ function digestVaultItemIntoScreens(item: VaultRecord, isRescan = false): VaultD
       createdAlertId = existingOpenAlert.id;
     }
 
-    const existingOpenFinding = securityState.findings.find((f) => f.resource === `Vault Item: ${item.id}` && f.status !== 'resolved');
+    const existingOpenFinding = bucket.findings.find((f) => f.resource === `Vault Item: ${item.id}` && f.status !== 'resolved');
     if (!existingOpenFinding) {
       const findingId = `FIND-VLT-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-      securityState.findings.unshift({
+      bucket.findings.unshift({
         id: findingId,
         title:
           item.dlpStatus === 'SUSPICIOUS_PHISHING'
@@ -1875,12 +2686,14 @@ function digestVaultItemIntoScreens(item: VaultRecord, isRescan = false): VaultD
   return summary;
 }
 
-// Vault items are stored and persisted inside securityState.vaultItems
+// Vault items are stored and persisted inside each tenant's bucket (vaultItems)
 
 // GET /api/vault/items
 app.get('/api/vault/items', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
   const { workspaceId, type, status, search } = req.query;
-  let items = [...securityState.vaultItems];
+  let items = bucket.vaultItems.filter((i) => canAccessUserOwnedItem(i, authUser));
 
   if (workspaceId) {
     items = items.filter((i) => i.workspaceId === workspaceId);
@@ -1911,15 +2724,21 @@ app.get('/api/vault/items', (req: Request, res: Response) => {
 
 // GET /api/vault/items/:id/download
 app.get('/api/vault/items/:id/download', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
   const { id } = req.params;
-  const item = securityState.vaultItems.find((i) => i.id === id);
+  const item = bucket.vaultItems.find((i) => i.id === id);
   if (!item) {
     return res.status(404).json({ success: false, error: 'Vault item not found.' });
   }
+  if (!canAccessUserOwnedItem(item, authUser)) {
+    return res.status(403).json({ success: false, error: 'Access denied to vault item.' });
+  }
   const downloadName = (item.fileName || `${item.id}.txt`).replace(/[^a-zA-Z0-9._-]/g, '_');
-  if (item.storedFilePath && fs.existsSync(item.storedFilePath)) {
+  const safePath = resolveSafeVaultFilePath(item.storedFilePath);
+  if (safePath && fs.existsSync(safePath)) {
     res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
-    return res.sendFile(path.resolve(item.storedFilePath));
+    return res.sendFile(safePath);
   }
   const fallbackBuffer = Buffer.from(item.rawContent || item.contentSnippet || '', 'utf8');
   res.setHeader('Content-Type', item.mimeType || 'text/plain; charset=utf-8');
@@ -1929,6 +2748,10 @@ app.get('/api/vault/items/:id/download', (req: Request, res: Response) => {
 
 // POST /api/vault/upload
 app.post('/api/vault/upload', async (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const {
     title,
     type = 'document',
@@ -1938,7 +2761,6 @@ app.post('/api/vault/upload', async (req: Request, res: Response) => {
     fileSize,
     mimeType,
     workspaceId = 'workspace_123',
-    uploadedBy = 'Operator (damoneward38@gmail.com)',
     monitoredChannels = [],
   } = req.body;
 
@@ -1984,10 +2806,13 @@ app.post('/api/vault/upload', async (req: Request, res: Response) => {
     'Continuous SIEM Threat Ingestion',
   ];
 
+  const uploader = authUser.email || authUser.id;
   const resolvedSize = fileSize || `${Math.max(0.1, Number((fileBuffer.length / 1024).toFixed(1)))} KB`;
   const newItem: VaultRecord = {
     id: itemId,
     workspaceId,
+    tenantId: authUser.tenantId,
+    ownerId: authUser.id,
     title: title || fileName || 'Uploaded Sensitive Payload',
     type,
     fileName: resolvedFileName,
@@ -2005,21 +2830,21 @@ app.post('/api/vault/upload', async (req: Request, res: Response) => {
     monitoredChannels: monitoredChannels.length > 0 ? monitoredChannels : defaultChannels,
     uploadedAt: new Date().toISOString(),
     lastScannedAt: new Date().toISOString(),
-    uploadedBy,
+    uploadedBy: uploader,
     parser,
     charactersExtracted: rawText.length,
     warnings,
     analysisSummary: `Saved permanently to enclave disk (${resolvedSize}, parser: ${parser}, ${rawText.length} chars extracted).`,
   };
 
-  // Run full security inspection & digest across Alerts, Findings, Events, Assets & Dashboard
-  const digestSummary = digestVaultItemIntoScreens(newItem, false);
-  securityState.vaultItems.unshift(newItem);
+  // Run full security inspection & digest across caller's tenant Alerts, Findings, Events, Assets & Dashboard
+  const digestSummary = digestVaultItemIntoScreens(bucket, newItem, false);
+  bucket.vaultItems.unshift(newItem);
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_vault_${Date.now()}`,
     workspaceId,
-    userId: uploadedBy,
+    userId: uploader,
     action: 'VAULT_PAYLOAD_PROTECTED',
     entity: 'vault_item',
     entityId: newItem.id,
@@ -2048,25 +2873,33 @@ app.post('/api/vault/upload', async (req: Request, res: Response) => {
 
 // POST /api/vault/scan/:id
 app.post('/api/vault/scan/:id', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { id } = req.params;
-  const item = securityState.vaultItems.find((i) => i.id === id);
+  const item = bucket.vaultItems.find((i) => i.id === id);
 
   if (!item) {
     return res.status(404).json({ success: false, error: 'Vault item not found.' });
   }
+  if (!canAccessUserOwnedItem(item, authUser)) {
+    return res.status(403).json({ success: false, error: 'Access denied to vault item.' });
+  }
 
   // Re-read saved disk artifact if present for full hash verification
-  if (item.storedFilePath && fs.existsSync(item.storedFilePath)) {
-    const fileBuffer = fs.readFileSync(item.storedFilePath);
+  const safePath = resolveSafeVaultFilePath(item.storedFilePath);
+  if (safePath && fs.existsSync(safePath)) {
+    const fileBuffer = fs.readFileSync(safePath);
     item.sha256Hash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
   }
 
-  const digestSummary = digestVaultItemIntoScreens(item, true);
+  const digestSummary = digestVaultItemIntoScreens(bucket, item, true);
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_scan_${Date.now()}`,
     workspaceId: item.workspaceId,
-    userId: 'Automated Threat Scanner Engine',
+    userId: authUser.email || 'Automated Threat Scanner Engine',
     action: 'VAULT_THREAT_SCAN_EXECUTED',
     entity: 'vault_item',
     entityId: item.id,
@@ -2091,44 +2924,52 @@ app.post('/api/vault/scan/:id', (req: Request, res: Response) => {
 
 // DELETE /api/vault/items/:id
 app.delete('/api/vault/items/:id', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { id } = req.params;
-  const index = securityState.vaultItems.findIndex((i) => i.id === id);
+  const index = bucket.vaultItems.findIndex((i) => i.id === id);
 
   if (index === -1) {
     return res.status(404).json({ success: false, error: 'Vault item not found.' });
   }
+  if (!canAccessUserOwnedItem(bucket.vaultItems[index], authUser)) {
+    return res.status(403).json({ success: false, error: 'Access denied to vault item.' });
+  }
 
-  const [removed] = securityState.vaultItems.splice(index, 1);
+  const [removed] = bucket.vaultItems.splice(index, 1);
 
-  // DoD 5220.22-M overwrite + unlink of stored disk file
-  if (removed.storedFilePath && fs.existsSync(removed.storedFilePath)) {
+  // DoD 5220.22-M overwrite + unlink of stored disk file (confined to VAULT_UPLOAD_DIR)
+  const safePath = resolveSafeVaultFilePath(removed.storedFilePath);
+  if (safePath && fs.existsSync(safePath)) {
     try {
-      const size = fs.statSync(removed.storedFilePath).size;
-      if (size > 0) fs.writeFileSync(removed.storedFilePath, crypto.randomBytes(Math.min(size, 65536)));
-      fs.unlinkSync(removed.storedFilePath);
+      const size = fs.statSync(safePath).size;
+      if (size > 0) fs.writeFileSync(safePath, crypto.randomBytes(Math.min(size, 65536)));
+      fs.unlinkSync(safePath);
     } catch (err) {
       console.warn('[SkyGuard] Failed to wipe disk payload:', err);
     }
   }
 
   // Mark linked vault findings/alerts resolved upon cryptographic shredding
-  for (const finding of securityState.findings) {
+  for (const finding of bucket.findings) {
     if (finding.resource === `Vault Item: ${removed.id}` && finding.status !== 'resolved') {
       finding.status = 'resolved';
     }
   }
-  for (const alert of securityState.alerts) {
+  for (const alert of bucket.alerts) {
     if (alert.target === removed.id && alert.status !== 'resolved') {
       alert.status = 'resolved';
     }
   }
 
-  securityState.enclaveActivityEvents.unshift({
+  bucket.enclaveActivityEvents.unshift({
     id: `EVT-${new Date().getFullYear()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
     type: 'privacy_request_completed',
     title: `Cryptographically shredded vault payload: ${removed.fileName || removed.title}`,
     pillar: 'Security',
-    actor: (req as any).authUser?.email || 'Operator',
+    actor: authUser.email || 'Operator',
     actorRole: 'Enclave Sanitizer',
     targetAsset: removed.fileName || removed.title,
     timestamp: 'Just now',
@@ -2138,10 +2979,10 @@ app.delete('/api/vault/items/:id', (req: Request, res: Response) => {
     status: 'success',
   });
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_del_${Date.now()}`,
     workspaceId: removed.workspaceId,
-    userId: (req as any).authUser?.email || 'Operator',
+    userId: authUser.email || 'Operator',
     action: 'VAULT_ITEM_CRYPTOGRAPHICALLY_SHREDDED',
     entity: 'vault_item',
     entityId: removed.id,
@@ -2164,37 +3005,56 @@ app.delete('/api/vault/items/:id', (req: Request, res: Response) => {
 // ==========================================
 // 12. ENTERPRISE CHECKOUT & AUTHENTICATION API
 // ==========================================
-// Enterprise orders are stored directly in securityState.orders
+// Enterprise orders are scoped per tenant & owner inside each TenantBucket
 
 app.post('/api/auth/signup', (req: Request, res: Response) => {
-  const { name, email, company, password, plan = 'pro', role = 'owner' } = req.body;
-  if (!email || !company) {
-    return res.status(400).json({ error: 'Work email and organization name are required.' });
+  const { name, email, company, password, plan = 'pro' } = req.body;
+  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const cleanCompany = typeof company === 'string' ? company.trim() : '';
+
+  if (!isValidEmail(normalizedEmail) || !cleanCompany) {
+    return res.status(400).json({ error: 'Valid work email and organization name are required.' });
+  }
+  if (typeof password !== 'string' || password.length < 8) {
+    return res.status(400).json({ error: 'Passphrase must be at least 8 characters long.' });
   }
 
-  const normalizedEmail = String(email).trim().toLowerCase();
-  const tenantSlug = String(company).toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 24) || 'enclave';
+  // Never allow signup to overwrite an existing user or join someone else's tenant
+  const existing = securityState.users.find((u) => u.email === normalizedEmail);
+  if (existing) {
+    return res.status(409).json({
+      success: false,
+      error: 'An account with this work email already exists. Please sign in instead.',
+    });
+  }
+
+  const tenantSlug = cleanCompany.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 24) || 'enclave';
   const nowIso = new Date().toISOString();
   const userId = `usr_${crypto.randomBytes(4).toString('hex')}`;
-  const tenantId = `tnt_${tenantSlug}_${crypto.randomBytes(2).toString('hex')}`;
+  const tenantId = `tnt_${tenantSlug}_${crypto.randomBytes(4).toString('hex')}`;
 
+  // New signups ALWAYS receive their own isolated tenant enclave as its owner
   const persistedUser: PersistedUserRecord = {
     id: userId,
-    name: name || normalizedEmail.split('@')[0].replace('.', ' ').replace(/^./, (s: string) => s.toUpperCase()),
+    name: typeof name === 'string' && name.trim()
+      ? name.trim()
+      : normalizedEmail.split('@')[0].replace(/[._]/g, ' ').replace(/\b\w/g, (s: string) => s.toUpperCase()),
     email: normalizedEmail,
-    role,
+    role: 'owner',
+    baseRole: 'owner',
     tenantId,
-    tenantName: company,
-    plan,
-    passwordHash: typeof password === 'string' && password ? hashPasswordScrypt(password) : undefined,
+    tenantName: cleanCompany,
+    plan: String(plan || 'pro'),
+    passwordHash: hashPasswordScrypt(password),
     mfaEnabled: true,
     emailVerified: false,
     createdAt: nowIso,
     lastLogin: nowIso,
   };
 
-  securityState.users = securityState.users.filter((u) => u.email !== normalizedEmail);
   securityState.users.push(persistedUser);
+  const bucket = createTenantBucket(tenantId, cleanCompany, { seededPrimary: false, ownerId: userId });
+  securityState.tenants[tenantId] = bucket;
 
   const user = {
     id: persistedUser.id,
@@ -2211,9 +3071,11 @@ app.post('/api/auth/signup', (req: Request, res: Response) => {
   };
 
   const token = 'sg_jwt_' + crypto.randomBytes(32).toString('hex');
-  skyGuardSessions.set(token, { user, expiresAt: Date.now() + SKYGUARD_SESSION_TTL_MS });
+  const expiresAt = Date.now() + SKYGUARD_SESSION_TTL_MS;
+  skyGuardSessions.set(token, { user, expiresAt });
+  setSessionCookie(req, res, token);
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: 'audit_signup_' + Date.now(),
     workspaceId: 'workspace_123',
     userId: user.id,
@@ -2221,7 +3083,7 @@ app.post('/api/auth/signup', (req: Request, res: Response) => {
     entity: 'tenant_enclave',
     entityId: user.tenantId,
     createdAt: nowIso,
-    metadata: { email: normalizedEmail, company, plan, role },
+    metadata: { email: normalizedEmail, company: cleanCompany, plan: persistedUser.plan, role: 'owner' },
   });
 
   persistSecurityState();
@@ -2230,11 +3092,15 @@ app.post('/api/auth/signup', (req: Request, res: Response) => {
     success: true,
     token,
     user,
+    expiresAt: new Date(expiresAt).toISOString(),
     message: 'Sovereign tenant enclave created and bound to cryptographic identity.',
   });
 });
 
 app.post('/api/auth/verify-email', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
   const { code } = req.body;
   if (!code || String(code).trim().length < 4) {
     return res.status(400).json({ error: 'Valid verification code is required.' });
@@ -2247,10 +3113,10 @@ app.post('/api/auth/verify-email', (req: Request, res: Response) => {
     const storedUser = securityState.users.find((u) => u.id === session.user.id);
     if (storedUser) storedUser.emailVerified = true;
   }
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: 'audit_verify_' + Date.now(),
     workspaceId: 'workspace_123',
-    userId: session?.user?.id || 'user_operator',
+    userId: authUser.id,
     action: 'EMAIL_IDENTITY_VERIFIED',
     entity: 'auth_session',
     entityId: verificationHash,
@@ -2262,54 +3128,122 @@ app.post('/api/auth/verify-email', (req: Request, res: Response) => {
 });
 
 app.post('/api/auth/forgot-password', (req: Request, res: Response) => {
-  const { email } = req.body;
-  if (!email) {
-    return res.status(400).json({ error: 'Enterprise email address is required.' });
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!isValidEmail(email)) {
+    return res.status(400).json({ error: 'Valid enterprise email address is required.' });
   }
-  const resetToken = 'sg_rst_' + crypto.randomBytes(16).toString('hex');
-  securityState.auditLogs.unshift({
-    id: 'audit_pwdreq_' + Date.now(),
-    workspaceId: 'workspace_123',
-    userId: email,
-    action: 'PASSWORD_RESET_REQUESTED',
-    entity: 'auth_session',
-    entityId: resetToken.slice(0, 14),
-    createdAt: new Date().toISOString(),
-    metadata: { email },
-  });
-  persistSecurityState();
+
+  const storedUser = securityState.users.find((u) => u.email === email);
+  if (storedUser) {
+    const rawResetToken = 'sg_rst_' + crypto.randomBytes(24).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawResetToken).digest('hex');
+    securityState.passwordResetTokens = (securityState.passwordResetTokens || []).filter(
+      (t) => t.email !== email && !t.used && t.expiresAt > Date.now()
+    );
+    securityState.passwordResetTokens.push({
+      id: `rst_${crypto.randomBytes(4).toString('hex')}`,
+      tokenHash,
+      userId: storedUser.id,
+      email,
+      expiresAt: Date.now() + 15 * 60 * 1000,
+      used: false,
+      createdAt: new Date().toISOString(),
+    });
+
+    const bucket = getTenantBucket(storedUser);
+    bucket.auditLogs.unshift({
+      id: 'audit_pwdreq_' + Date.now(),
+      workspaceId: 'workspace_123',
+      userId: storedUser.id,
+      action: 'PASSWORD_RESET_REQUESTED',
+      entity: 'auth_session',
+      entityId: tokenHash.slice(0, 14),
+      createdAt: new Date().toISOString(),
+      metadata: { email },
+    });
+    persistSecurityState();
+
+    if (process.env.NODE_ENV !== 'production') {
+      console.info(`[SkyGuard Recovery] One-time reset token issued for ${email} (expires in 15m).`);
+    }
+  }
+
+  // Uniform response without exposing token in HTTP payload or confirming account existence
   res.json({
     success: true,
-    resetToken,
-    message: 'Cryptographic passphrase reset token generated and dispatched.',
+    message: 'If an enclave account matches that email, a one-time cryptographic recovery token has been issued.',
   });
 });
 
 app.post('/api/auth/reset-password', (req: Request, res: Response) => {
-  const { token, newPassword, email } = req.body;
-  if (!newPassword || String(newPassword).length < 8) {
+  const { token, newPassword, email, currentPassword } = req.body || {};
+  if (!newPassword || typeof newPassword !== 'string' || newPassword.length < 8) {
     return res.status(400).json({ error: 'New passphrase must be at least 8 characters.' });
   }
-  const passwordDigest = crypto.createHash('sha256').update(String(newPassword)).digest('hex').slice(0, 16);
-  if (email) {
-    const storedUser = securityState.users.find((u) => u.email === String(email).trim().toLowerCase());
-    if (storedUser) storedUser.passwordHash = hashPasswordScrypt(String(newPassword));
+
+  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const rawToken = typeof token === 'string' ? token.trim() : '';
+  const authUser = getAuthUser(req);
+  let targetUser: PersistedUserRecord | undefined;
+
+  if (rawToken) {
+    const incomingHash = crypto.createHash('sha256').update(rawToken).digest();
+    const now = Date.now();
+    const matchedRecord = (securityState.passwordResetTokens || []).find((rec) => {
+      if (rec.used || rec.expiresAt <= now) return false;
+      if (normalizedEmail && rec.email !== normalizedEmail) return false;
+      const storedBuf = Buffer.from(rec.tokenHash, 'hex');
+      if (storedBuf.length !== incomingHash.length) return false;
+      return crypto.timingSafeEqual(storedBuf, incomingHash);
+    });
+
+    if (!matchedRecord) {
+      return res.status(400).json({ error: 'Invalid or expired password recovery token.' });
+    }
+    matchedRecord.used = true;
+    targetUser = securityState.users.find((u) => u.id === matchedRecord.userId);
+  } else if (authUser && typeof currentPassword === 'string' && currentPassword) {
+    const candidate = securityState.users.find((u) => u.id === authUser.id);
+    if (!candidate || !candidate.passwordHash || !verifyScryptHash(currentPassword, candidate.passwordHash)) {
+      return res.status(401).json({ error: 'Current passphrase verification failed.' });
+    }
+    targetUser = candidate;
+  } else {
+    return res.status(401).json({
+      error: 'A valid recovery token or authenticated current passphrase is required to reset credentials.',
+    });
   }
-  securityState.auditLogs.unshift({
+
+  if (!targetUser) {
+    return res.status(404).json({ error: 'Account record not found.' });
+  }
+
+  targetUser.passwordHash = hashPasswordScrypt(newPassword);
+  revokeAllUserSessions(targetUser.id);
+  clearSessionCookie(req, res);
+
+  const passwordDigest = crypto.createHash('sha256').update(newPassword).digest('hex').slice(0, 16);
+  const bucket = getTenantBucket(targetUser);
+  bucket.auditLogs.unshift({
     id: 'audit_pwdreset_' + Date.now(),
     workspaceId: 'workspace_123',
-    userId: 'user_operator',
+    userId: targetUser.id,
     action: 'PASSPHRASE_ROTATED',
     entity: 'auth_credentials',
     entityId: passwordDigest,
     createdAt: new Date().toISOString(),
-    metadata: { tokenProvided: Boolean(token), passwordDigest },
+    metadata: { tokenProvided: Boolean(rawToken), sessionsRevoked: true },
   });
   persistSecurityState();
-  res.json({ success: true, message: 'Enclave passphrase rotated and hashed.' });
+
+  res.json({ success: true, message: 'Enclave passphrase rotated, hashed, and prior sessions revoked.' });
 });
 
 app.post('/api/auth/mfa', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { enabled = true, method = 'FIDO2_HARDWARE' } = req.body;
   const attestationId = 'fido2_' + crypto.randomBytes(12).toString('hex');
   const token = (req as any).authToken;
@@ -2319,10 +3253,10 @@ app.post('/api/auth/mfa', (req: Request, res: Response) => {
     const storedUser = securityState.users.find((u) => u.id === session.user.id);
     if (storedUser) storedUser.mfaEnabled = Boolean(enabled);
   }
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: 'audit_mfa_' + Date.now(),
     workspaceId: 'workspace_123',
-    userId: session?.user?.id || 'user_operator',
+    userId: authUser.id,
     action: enabled ? 'MFA_HARDWARE_ENROLLED' : 'MFA_DISABLED',
     entity: 'hardware_token',
     entityId: attestationId,
@@ -2339,6 +3273,10 @@ app.post('/api/auth/mfa', (req: Request, res: Response) => {
 });
 
 app.post('/api/privacy/shred', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { keyId } = req.body;
   if (!keyId || !String(keyId).trim()) {
     return res.status(400).json({ error: 'Subject KMS Key ID or User UUID is required.' });
@@ -2347,10 +3285,10 @@ app.post('/api/privacy/shred', (req: Request, res: Response) => {
   const digest = crypto.createHash('sha256').update(`DoD_5220_22M_SHRED_${cleanKeyId}_${Date.now()}`).digest('hex').toUpperCase();
   const certificateId = `SHRED-REC-2026-${digest.slice(0, 8)}`;
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: 'audit_shred_' + Date.now(),
     workspaceId: 'workspace_123',
-    userId: 'Privacy Officer',
+    userId: authUser.email || 'Privacy Officer',
     action: 'KMS_KEY_CRYPTOGRAPHICALLY_SHREDDED',
     entity: 'kms_key',
     entityId: cleanKeyId,
@@ -2358,13 +3296,13 @@ app.post('/api/privacy/shred', (req: Request, res: Response) => {
     metadata: { certificateId, protocol: 'DoD 5220.22-M + NIST SP 800-88 Purge', sha256Proof: digest },
   });
 
-  securityState.enclaveActivityEvents.unshift({
+  bucket.enclaveActivityEvents.unshift({
     id: `EVT-${new Date().getFullYear()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
     type: 'privacy_request_completed',
     title: `Cryptographic key shredded (${cleanKeyId})`,
     pillar: 'Compliance',
-    actor: (req as any).authUser?.email || 'Privacy Officer',
-    actorRole: 'Privacy Officer',
+    actor: authUser.email || 'Privacy Officer',
+    actorRole: authUser.role || 'Privacy Officer',
     targetAsset: cleanKeyId,
     timestamp: 'Just now',
     details: `Issued Certificate #${certificateId} under DoD 5220.22-M purge protocol.`,
@@ -2383,8 +3321,9 @@ app.post('/api/privacy/shred', (req: Request, res: Response) => {
   });
 });
 
-// Checkout Order Processing API
+// Checkout Order Processing API (scoped per authenticated tenant/owner, or isolated public checkout bucket)
 app.post('/api/checkout/process', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
   const {
     planId = 'enterprise',
     planName = 'Sovereign Enterprise',
@@ -2404,21 +3343,31 @@ app.post('/api/checkout/process', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Billing details (name, email, company) are mandatory for sovereign license generation.' });
   }
 
+  const targetTenantId = authUser?.tenantId || 'tnt_public_checkout';
+  const bucket = getTenantBucket({
+    tenantId: targetTenantId,
+    tenantName: authUser?.tenantName || 'Public Checkout Enclave',
+  });
+
   const orderId = `SKY-ORD-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
   const licenseKey = `SG-${planId.toUpperCase().slice(0, 3)}-${crypto.randomBytes(3).toString('hex').toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
   const tenantSlug = billingDetails.company.toLowerCase().replace(/[^a-z0-9]/g, '') || 'enclave';
   const tenantUrl = `https://${tenantSlug}.skyguard.mesh`;
   const transactionHash = '0x' + crypto.createHash('sha256').update(orderId + billingDetails.email + Date.now()).digest('hex');
 
-  const paymentDesc = paymentMethod === 'card' 
+  const paymentDesc = paymentMethod === 'card'
     ? `Corporate Card (${cardBrand} •••• ${cardLast4})`
     : paymentMethod === 'invoice'
     ? 'Net-30 Enterprise ACH Wire Invoice'
     : 'Sovereign Defense Escrow Protocol';
 
+  const ownerEmail = authUser?.email || String(billingDetails.email).trim().toLowerCase();
   const newOrder: SkyGuardOrderRecord = {
     orderId,
     timestamp: new Date().toISOString(),
+    tenantId: targetTenantId,
+    ownerId: authUser?.id,
+    ownerEmail,
     planId,
     planName,
     billingCycle,
@@ -2435,13 +3384,12 @@ app.post('/api/checkout/process', (req: Request, res: Response) => {
     status: 'PROVISIONED',
   };
 
-  securityState.orders.unshift(newOrder);
+  bucket.orders.unshift(newOrder);
 
-  // Record audit log
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: 'audit_ord_' + Date.now(),
     workspaceId: 'workspace_123',
-    userId: 'user_operator',
+    userId: ownerEmail,
     action: 'ORDER_PROVISIONED',
     entity: 'license_subscription',
     entityId: orderId,
@@ -2454,8 +3402,7 @@ app.post('/api/checkout/process', (req: Request, res: Response) => {
     },
   });
 
-  // Record system telemetry event
-  securityState.events.unshift({
+  bucket.events.unshift({
     id: 'evt_lic_' + Date.now(),
     workspaceId: 'workspace_123',
     type: 'license_activated',
@@ -2478,17 +3425,25 @@ app.post('/api/checkout/process', (req: Request, res: Response) => {
 });
 
 app.get('/api/checkout/orders', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  const visibleOrders = bucket.orders.filter((o) => canAccessUserOwnedItem(o, authUser));
   res.json({
     success: true,
-    count: securityState.orders.length,
-    orders: securityState.orders,
+    count: visibleOrders.length,
+    orders: visibleOrders,
   });
 });
 
 app.get('/api/checkout/orders/:id', (req: Request, res: Response) => {
-  const order = securityState.orders.find((o) => o.orderId === req.params.id);
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  const order = bucket.orders.find((o) => o.orderId === req.params.id);
   if (!order) {
     return res.status(404).json({ error: 'Order not found' });
+  }
+  if (!canAccessUserOwnedItem(order, authUser)) {
+    return res.status(403).json({ error: 'Access denied to order record' });
   }
   res.json({ success: true, order });
 });
@@ -2497,6 +3452,10 @@ app.get('/api/checkout/orders/:id', (req: Request, res: Response) => {
 // 12.5 CENTER OPERATIONS & GOVERNANCE PIPELINES
 // ==========================================
 app.post('/api/platform/apikeys', (req: Request, res: Response) => {
+  const authUser = requireAdminRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { name, role = 'ingestion_only' } = req.body;
   if (!name || !String(name).trim()) {
     return res.status(400).json({ error: 'API key name is required.' });
@@ -2515,10 +3474,10 @@ app.post('/api/platform/apikeys', (req: Request, res: Response) => {
     status: 'active',
   };
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_key_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'Platform Administrator',
+    userId: authUser.email || 'Platform Administrator',
     action: 'API_KEY_CREATED',
     entity: 'api_key',
     entityId: keyId,
@@ -2531,11 +3490,15 @@ app.post('/api/platform/apikeys', (req: Request, res: Response) => {
 });
 
 app.delete('/api/platform/apikeys/:id', (req: Request, res: Response) => {
+  const authUser = requireAdminRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { id } = req.params;
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_keyrev_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'Platform Administrator',
+    userId: authUser.email || 'Platform Administrator',
     action: 'API_KEY_REVOKED',
     entity: 'api_key',
     entityId: id,
@@ -2547,6 +3510,10 @@ app.delete('/api/platform/apikeys/:id', (req: Request, res: Response) => {
 });
 
 app.post('/api/security/waf-rules', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { name, type = 'sql_injection', action = 'block' } = req.body;
   if (!name || !String(name).trim()) {
     return res.status(400).json({ error: 'WAF rule name is required.' });
@@ -2563,11 +3530,11 @@ app.post('/api/security/waf-rules', (req: Request, res: Response) => {
     severity: 'high' as const,
   };
 
-  securityState.wafRules.unshift(rule as any);
-  securityState.auditLogs.unshift({
+  bucket.wafRules.unshift(rule as any);
+  bucket.auditLogs.unshift({
     id: `audit_waf_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'Security Administrator',
+    userId: authUser.email || 'Security Administrator',
     action: 'WAF_RULE_ENFORCED',
     entity: 'waf_rule',
     entityId: ruleId,
@@ -2580,6 +3547,10 @@ app.post('/api/security/waf-rules', (req: Request, res: Response) => {
 });
 
 app.post('/api/security/remediate', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { findingId, title } = req.body;
   const remediationHash = crypto
     .createHash('sha256')
@@ -2587,15 +3558,15 @@ app.post('/api/security/remediate', (req: Request, res: Response) => {
     .digest('hex')
     .slice(0, 16);
 
-  const finding = securityState.findings.find((f) => f.id === findingId);
+  const finding = bucket.findings.find((f) => f.id === findingId);
   if (finding) {
     finding.status = 'resolved';
   }
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_rem_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'Security Operations',
+    userId: authUser.email || 'Security Operations',
     action: 'FINDING_REMEDIATED',
     entity: 'security_finding',
     entityId: findingId || 'finding_unknown',
@@ -2608,6 +3579,10 @@ app.post('/api/security/remediate', (req: Request, res: Response) => {
 });
 
 app.post('/api/alerts', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { title, severity = 'high', status = 'new', source = 'authentication', affectedAsset = 'api.skyguard.com', assignedTo = null } = req.body;
   if (!title || !String(title).trim()) {
     return res.status(400).json({ error: 'Alert title is required.' });
@@ -2636,9 +3611,9 @@ app.post('/api/alerts', (req: Request, res: Response) => {
     evidenceDigest,
   };
 
-  securityState.alerts.unshift(alert as any);
+  bucket.alerts.unshift(alert as any);
 
-  securityState.events.unshift({
+  bucket.events.unshift({
     id: `evt_${Date.now()}`,
     workspaceId: 'workspace_123',
     type: 'security_alert',
@@ -2651,10 +3626,10 @@ app.post('/api/alerts', (req: Request, res: Response) => {
     createdAt,
   });
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_alrt_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'SOC Operator',
+    userId: authUser.email || 'SOC Operator',
     action: 'ALERT_CREATED',
     entity: 'alert',
     entityId: alertId,
@@ -2667,21 +3642,26 @@ app.post('/api/alerts', (req: Request, res: Response) => {
 });
 
 app.patch('/api/alerts/:id', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { id } = req.params;
   const { status = 'resolved', action = 'CONTAINMENT_EXECUTED', assignedTo } = req.body;
   const evidenceDigest = 'sha256:' + crypto.createHash('sha256').update(`${id}_${status}_${Date.now()}`).digest('hex').slice(0, 16);
 
-  const alert = securityState.alerts.find((a) => a.id === id);
-  if (alert) {
-    if (status) alert.status = status;
-    if (assignedTo !== undefined) alert.assignedTo = assignedTo;
-    alert.evidenceDigest = evidenceDigest;
+  const alert = bucket.alerts.find((a) => a.id === id);
+  if (!alert) {
+    return res.status(404).json({ success: false, error: 'Alert not found in tenant enclave.' });
   }
+  if (status) alert.status = status;
+  if (assignedTo !== undefined) alert.assignedTo = assignedTo;
+  alert.evidenceDigest = evidenceDigest;
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_alrt_upd_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'SOC Operator',
+    userId: authUser.email || 'SOC Operator',
     action: status === 'resolved' ? 'ALERT_RESOLVED' : 'ALERT_STATUS_UPDATED',
     entity: 'alert',
     entityId: id,
@@ -2694,6 +3674,10 @@ app.patch('/api/alerts/:id', (req: Request, res: Response) => {
 });
 
 app.post('/api/assets', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { name, category = 'APIs', identifier, environment = 'production' } = req.body;
   if (!name || !identifier) {
     return res.status(400).json({ error: 'Asset name and identifier are required.' });
@@ -2717,12 +3701,12 @@ app.post('/api/assets', (req: Request, res: Response) => {
     wafShielded: true,
   };
 
-  securityState.inventoryAssets.unshift(asset as any);
+  bucket.inventoryAssets.unshift(asset as any);
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_ast_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'Asset Administrator',
+    userId: authUser.email || 'Asset Administrator',
     action: 'ASSET_REGISTERED',
     entity: 'asset',
     entityId: assetId,
@@ -2735,14 +3719,18 @@ app.post('/api/assets', (req: Request, res: Response) => {
 });
 
 app.post('/api/compliance/evidence', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { frameworkId, frameworkName, version, score } = req.body;
   const generatedAt = new Date().toISOString();
   const signature = 'sha256:' + crypto.createHash('sha256').update(`${frameworkId}_${version}_${generatedAt}`).digest('hex');
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_comp_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'Compliance Officer',
+    userId: authUser.email || 'Compliance Officer',
     action: 'COMPLIANCE_EVIDENCE_SIGNED',
     entity: 'compliance_framework',
     entityId: frameworkId || 'soc2',
@@ -2755,6 +3743,10 @@ app.post('/api/compliance/evidence', (req: Request, res: Response) => {
 });
 
 app.post('/api/whitelabel/proposal', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { name, email, company, tier = 'base', addons = [], notes = '', brandPreview } = req.body;
   if (!name || !email) {
     return res.status(400).json({ error: 'Contact name and work email are required.' });
@@ -2773,10 +3765,10 @@ app.post('/api/whitelabel/proposal', (req: Request, res: Response) => {
     sla: '5-Year 99.999% Guaranteed SLA with Dedicated Level-3 Cyber Response Team',
   };
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_wl_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: email,
+    userId: authUser.email || email,
     action: 'WHITELABEL_PROPOSAL_REGISTERED',
     entity: 'oem_proposal',
     entityId: proposalId,
@@ -2789,13 +3781,17 @@ app.post('/api/whitelabel/proposal', (req: Request, res: Response) => {
 });
 
 app.post('/api/workspaces', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { name, apexDomain } = req.body;
   const workspaceId = `workspace_${crypto.randomBytes(3).toString('hex')}`;
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_ws_${Date.now()}`,
     workspaceId,
-    userId: 'Root Owner',
+    userId: authUser.email || 'Root Owner',
     action: 'WORKSPACE_CREATED',
     entity: 'workspace',
     entityId: workspaceId,
@@ -2808,17 +3804,21 @@ app.post('/api/workspaces', (req: Request, res: Response) => {
 });
 
 app.patch('/api/security/waf-rules/:id', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { id } = req.params;
   const { status } = req.body;
-  const rule = securityState.wafRules.find((r) => r.id === id);
+  const rule = bucket.wafRules.find((r) => r.id === id);
   if (rule && status) {
     rule.status = status;
     rule.updatedAt = new Date().toISOString();
   }
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_waftog_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'Security Administrator',
+    userId: authUser.email || 'Security Administrator',
     action: status === 'active' ? 'WAF_RULE_ENABLED' : 'WAF_RULE_DISABLED',
     entity: 'waf_rule',
     entityId: id,
@@ -2830,6 +3830,10 @@ app.patch('/api/security/waf-rules/:id', (req: Request, res: Response) => {
 });
 
 app.post('/api/privacy/consent', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { subjectEmail, subjectId, purposes = ['Essential Cookies'], source, legalBasis } = req.body;
   if (!subjectEmail || !String(subjectEmail).trim()) {
     return res.status(400).json({ error: 'Data subject email is required.' });
@@ -2852,11 +3856,11 @@ app.post('/api/privacy/consent', (req: Request, res: Response) => {
     signatureHash,
   };
 
-  securityState.consentRecords.unshift(record);
-  securityState.auditLogs.unshift({
+  bucket.consentRecords.unshift(record);
+  bucket.auditLogs.unshift({
     id: `audit_csnt_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'Privacy Officer',
+    userId: authUser.email || 'Privacy Officer',
     action: 'CONSENT_RECORD_SIGNED',
     entity: 'consent_record',
     entityId: recordId,
@@ -2869,22 +3873,26 @@ app.post('/api/privacy/consent', (req: Request, res: Response) => {
 });
 
 app.patch('/api/privacy/consent/:id', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { id } = req.params;
   const { status = 'withdrawn', subjectEmail } = req.body;
   const timestamp = new Date().toISOString();
   const revocationHash = '0x' + crypto.createHash('sha256').update(`revoke_${id}_${timestamp}`).digest('hex');
 
-  const consent = securityState.consentRecords.find((c) => c.id === id);
+  const consent = bucket.consentRecords.find((c) => c.id === id);
   if (consent) {
     consent.status = status;
     consent.legalBasis = 'Revoked by Data Subject (GDPR Art. 7(3))';
     consent.timestamp = timestamp;
   }
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_csnt_rev_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'Privacy Officer',
+    userId: authUser.email || 'Privacy Officer',
     action: 'CONSENT_WITHDRAWN',
     entity: 'consent_record',
     entityId: id,
@@ -2896,11 +3904,23 @@ app.patch('/api/privacy/consent/:id', (req: Request, res: Response) => {
   res.json({ success: true, id, status, timestamp, revocationHash });
 });
 
-app.post('/api/integrations/webhooks', (req: Request, res: Response) => {
+app.post('/api/integrations/webhooks', async (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { name, url } = req.body;
   if (!name || !url) {
     return res.status(400).json({ error: 'Webhook name and destination URL are required.' });
   }
+  const validation = await validateSafeOutboundWebhookUrl(String(url).trim());
+  if (!validation.valid) {
+    return res.status(400).json({
+      success: false,
+      error: validation.reason || 'Webhook destination rejected by SSRF outbound policy.',
+    });
+  }
+
   const connectorId = `custom_webhook_${crypto.randomBytes(3).toString('hex')}`;
   const connector = {
     id: connectorId,
@@ -2910,14 +3930,14 @@ app.post('/api/integrations/webhooks', (req: Request, res: Response) => {
     status: 'connected' as const,
     lastSync: 'Real-time',
     eventsIngestedToday: 0,
-    description: `Custom enterprise webhook forwarding to ${String(url).trim()}`,
+    description: `Custom enterprise webhook forwarding to ${validation.url!.origin}`,
   };
 
-  securityState.integrations.push(connector);
-  securityState.auditLogs.unshift({
+  bucket.integrations.push(connector);
+  bucket.auditLogs.unshift({
     id: `audit_wh_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: 'Integration Administrator',
+    userId: authUser.email || 'Integration Administrator',
     action: 'WEBHOOK_CONNECTOR_REGISTERED',
     entity: 'integration_connector',
     entityId: connectorId,
@@ -2930,13 +3950,17 @@ app.post('/api/integrations/webhooks', (req: Request, res: Response) => {
 });
 
 app.post('/api/workspaces/:id/users', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { id } = req.params;
   const { name, email, role } = req.body;
   const userId = `user_${crypto.randomBytes(3).toString('hex')}`;
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_wsusr_${Date.now()}`,
     workspaceId: id,
-    userId: 'Root Owner',
+    userId: authUser.email || 'Root Owner',
     action: 'USER_CREATED',
     entity: 'user',
     entityId: userId,
@@ -2948,13 +3972,17 @@ app.post('/api/workspaces/:id/users', (req: Request, res: Response) => {
 });
 
 app.post('/api/workspaces/:id/reports', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { id } = req.params;
   const { title, type, securityScore } = req.body;
   const reportId = `rep_${String(type || 'exec').toLowerCase()}_${crypto.randomBytes(3).toString('hex')}`;
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_wsrep_${Date.now()}`,
     workspaceId: id,
-    userId: 'Compliance Officer',
+    userId: authUser.email || 'Compliance Officer',
     action: 'REPORT_GENERATED',
     entity: 'report',
     entityId: reportId,
@@ -3371,13 +4399,32 @@ function collectSourceFiles(dirPath: string, rootDir: string, out: Array<{ path:
   return out;
 }
 
-app.get('/api/skyguard/health', (_req: Request, res: Response) => {
-  const mem = process.memoryUsage();
-  const openFindings = securityState.findings.filter((f) => f.status !== 'resolved').length;
+app.get('/api/skyguard/health', (req: Request, res: Response) => {
   const gmailConfigured = fs.existsSync(path.join(process.cwd(), 'firebase-applet-config.json'));
   const geminiConfigured = Boolean((process.env.GEMINI_API_KEY || '').trim());
+  const authUser = getAuthUser(req);
 
-  res.json({
+  if (!authUser) {
+    return res.json({
+      success: true,
+      status: 'OPERATIONAL',
+      service: 'SkyGuard Business Protection Intelligence',
+      uptimeSeconds: Math.floor(process.uptime()),
+      geminiConfigured,
+      geminiModel: geminiConfigured ? 'gemini-4-hydrogen' : null,
+      gmailOAuthConfigured: gmailConfigured,
+      virusTotalConfigured: Boolean((process.env.VIRUSTOTAL_API_KEY || '').trim()),
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  const mem = process.memoryUsage();
+  const bucket = getTenantBucket(authUser);
+  const openFindings = bucket.findings.filter((f) => f.status !== 'resolved').length;
+  const visibleVaultItems = bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser));
+  const visibleEmails = bucket.scannedEmails.filter((e) => canAccessUserOwnedItem(e, authUser));
+
+  return res.json({
     success: true,
     status: 'OPERATIONAL',
     service: 'SkyGuard Business Protection Intelligence',
@@ -3389,22 +4436,25 @@ app.get('/api/skyguard/health', (_req: Request, res: Response) => {
     gmailOAuthConfigured: gmailConfigured,
     virusTotalConfigured: Boolean((process.env.VIRUSTOTAL_API_KEY || '').trim()),
     counts: {
-      findings: securityState.findings.length,
+      findings: bucket.findings.length,
       openFindings,
-      vaultItems: securityState.vaultItems.length,
-      pipelines: securityState.pipelines.length,
-      pipelineRuns: securityState.pipelineRuns.length,
-      scannedEmails: securityState.scannedEmails.length,
-      alerts: securityState.alerts.length,
-      auditLogs: securityState.auditLogs.length,
+      vaultItems: visibleVaultItems.length,
+      pipelines: bucket.pipelines.length,
+      pipelineRuns: bucket.pipelineRuns.length,
+      scannedEmails: visibleEmails.length,
+      alerts: bucket.alerts.length,
+      auditLogs: bucket.auditLogs.length,
     },
     timestamp: new Date().toISOString(),
   });
 });
 
-app.get('/api/skyguard/integrations', (_req: Request, res: Response) => {
+app.get('/api/skyguard/integrations', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  const visibleEmails = bucket.scannedEmails.filter((e) => canAccessUserOwnedItem(e, authUser));
   const hasFirebaseConfig = fs.existsSync(path.join(process.cwd(), 'firebase-applet-config.json'));
-  const gmailEmailCount = securityState.scannedEmails.filter((e) => e.provider === 'gmail').length;
+  const gmailEmailCount = visibleEmails.filter((e) => e.provider === 'gmail').length;
   const providerConnectors = [
     {
       id: 'gmail',
@@ -3420,7 +4470,7 @@ app.get('/api/skyguard/integrations', (_req: Request, res: Response) => {
       name: 'Microsoft Outlook (.eml / Manual Sandbox)',
       status: 'manual_ingestion_ready',
       scope: 'EML & Header Inspection',
-      syncedCount: securityState.scannedEmails.filter((e) => e.provider === 'manual_eml').length,
+      syncedCount: visibleEmails.filter((e) => e.provider === 'manual_eml').length,
     },
   ];
 
@@ -3428,7 +4478,7 @@ app.get('/api/skyguard/integrations', (_req: Request, res: Response) => {
     success: true,
     integrations: [
       ...providerConnectors,
-      ...securityState.integrations.map((i) => ({
+      ...bucket.integrations.map((i) => ({
         id: i.id,
         provider: i.name,
         name: i.name,
@@ -3464,8 +4514,10 @@ app.get('/api/skyguard/integrations/:provider/authorize', (req: Request, res: Re
   });
 });
 
-app.get('/api/skyguard/security/findings', (_req: Request, res: Response) => {
-  const normalized = securityState.findings.map((f) => ({
+app.get('/api/skyguard/security/findings', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  const normalized = bucket.findings.map((f) => ({
     id: f.id,
     title: f.title,
     severity: String(f.severity || 'medium').toUpperCase() as 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW',
@@ -3487,6 +4539,10 @@ app.get('/api/skyguard/security/findings', (_req: Request, res: Response) => {
 });
 
 app.post('/api/skyguard/security/findings', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { title, severity = 'HIGH', description, source = 'Manual Security Sensor', evidence } = req.body || {};
   if (!String(title || '').trim() || !String(description || '').trim()) {
     return res.status(400).json({ success: false, error: 'Finding title and description are required.' });
@@ -3522,11 +4578,11 @@ app.post('/api/skyguard/security/findings', (req: Request, res: Response) => {
     discoveredAt: 'Just now',
   };
 
-  securityState.findings.unshift(newFinding);
-  securityState.auditLogs.unshift({
+  bucket.findings.unshift(newFinding);
+  bucket.auditLogs.unshift({
     id: `audit_sgf_new_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: (req as any).authUser?.email || 'Operator',
+    userId: authUser.email || 'Operator',
     action: 'SECURITY_FINDING_CREATED',
     entity: 'security_finding',
     entityId: id,
@@ -3548,18 +4604,22 @@ app.post('/api/skyguard/security/findings', (req: Request, res: Response) => {
 });
 
 app.patch('/api/skyguard/security/findings/:id', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { id } = req.params;
   const nextStatus = req.body?.status === 'open' ? 'open' : 'resolved';
-  const finding = securityState.findings.find((f) => f.id === id);
+  const finding = bucket.findings.find((f) => f.id === id);
   if (!finding) {
     return res.status(404).json({ success: false, error: 'Security finding not found.' });
   }
   finding.status = nextStatus;
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_sgfind_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: (req as any).authUser?.email || 'Security Operator',
+    userId: authUser.email || 'Security Operator',
     action: nextStatus === 'resolved' ? 'FINDING_REMEDIATED' : 'FINDING_REOPENED',
     entity: 'security_finding',
     entityId: id,
@@ -3579,6 +4639,12 @@ app.patch('/api/skyguard/security/findings/:id', (req: Request, res: Response) =
 });
 
 app.post('/api/skyguard/assistant/chat', async (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  if (!authUser) {
+    return res.status(401).json({ success: false, error: 'Authentication required' });
+  }
+  const bucket = getTenantBucket(authUser);
+
   const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
   const history = Array.isArray(req.body?.history) ? req.body.history : [];
   if (!message) {
@@ -3593,9 +4659,11 @@ app.post('/api/skyguard/assistant/chat', async (req: Request, res: Response) => 
     });
   }
 
-  const openFindings = securityState.findings.filter((f) => f.status !== 'resolved');
-  const openAlerts = securityState.alerts.filter((a) => a.status !== 'resolved');
-  const vaultSummary = securityState.vaultItems.slice(0, 8).map((v) => ({
+  const visibleVaultItems = bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser));
+  const visibleEmails = bucket.scannedEmails.filter((e) => canAccessUserOwnedItem(e, authUser));
+  const openFindings = bucket.findings.filter((f) => f.status !== 'resolved');
+  const openAlerts = bucket.alerts.filter((a) => a.status !== 'resolved');
+  const vaultSummary = visibleVaultItems.slice(0, 8).map((v) => ({
     title: v.title,
     fileName: v.fileName,
     type: v.type,
@@ -3603,7 +4671,7 @@ app.post('/api/skyguard/assistant/chat', async (req: Request, res: Response) => 
     monitoringStatus: v.monitoringStatus,
     findings: v.dlpFindings,
   }));
-  const emailSummary = securityState.scannedEmails.slice(0, 6).map((e) => ({
+  const emailSummary = visibleEmails.slice(0, 6).map((e) => ({
     from: e.from,
     subject: e.subject,
     dlpStatus: e.dlpStatus,
@@ -3611,16 +4679,17 @@ app.post('/api/skyguard/assistant/chat', async (req: Request, res: Response) => 
   }));
 
   const groundedContext = {
-    operator: (req as any).authUser?.email || 'Operator',
+    operator: authUser.email || 'Operator',
+    tenantId: authUser.tenantId,
     openFindingsCount: openFindings.length,
     openFindings: openFindings.slice(0, 8).map((f) => ({ id: f.id, title: f.title, severity: f.severity, resource: f.resource })),
     openAlertsCount: openAlerts.length,
-    vaultItemsCount: securityState.vaultItems.length,
+    vaultItemsCount: visibleVaultItems.length,
     recentVaultItems: vaultSummary,
-    scannedEmailsCount: securityState.scannedEmails.length,
+    scannedEmailsCount: visibleEmails.length,
     recentScannedEmails: emailSummary,
-    pipelinesCount: securityState.pipelines.length,
-    complianceFrameworks: securityState.complianceFrameworks.map((c) => ({ name: c.name, score: c.overallScore })),
+    pipelinesCount: bucket.pipelines.length,
+    complianceFrameworks: bucket.complianceFrameworks.map((c) => ({ name: c.name, score: c.overallScore })),
   };
 
   const systemInstruction = [
@@ -3645,7 +4714,6 @@ app.post('/api/skyguard/assistant/chat', async (req: Request, res: Response) => 
       parts: [{ text: String(h.content) }],
     }));
 
-  // Ensure Gemini multi-turn conversation always starts cleanly with a 'user' turn
   while (rawHistory.length > 0 && rawHistory[0].role !== 'user') {
     rawHistory.shift();
   }
@@ -3667,18 +4735,19 @@ app.post('/api/skyguard/assistant/chat', async (req: Request, res: Response) => 
     );
 
     const nowIso = new Date().toISOString();
-    securityState.assistantMessages.push(
+    const userMessages = getUserAssistantMessages(bucket, authUser.id);
+    userMessages.push(
       { role: 'user', content: message, timestamp: nowIso },
       { role: 'assistant', content: replyText, timestamp: nowIso }
     );
-    if (securityState.assistantMessages.length > 100) {
-      securityState.assistantMessages = securityState.assistantMessages.slice(-100);
+    if (userMessages.length > 100) {
+      bucket.assistantMessagesByUser[authUser.id] = userMessages.slice(-100);
     }
 
-    securityState.auditLogs.unshift({
+    bucket.auditLogs.unshift({
       id: `audit_ai_${Date.now()}`,
       workspaceId: 'workspace_123',
-      userId: (req as any).authUser?.email || 'Operator',
+      userId: authUser.email || 'Operator',
       action: 'AI_ASSISTANT_QUERY',
       entity: 'gemini_assistant',
       entityId: modelUsed,
@@ -3691,12 +4760,12 @@ app.post('/api/skyguard/assistant/chat', async (req: Request, res: Response) => 
       success: true,
       model: modelUsed,
       response: replyText,
-      messages: securityState.assistantMessages,
+      messages: getUserAssistantMessages(bucket, authUser.id),
       contextSummary: {
         openFindings: openFindings.length,
-        vaultItems: securityState.vaultItems.length,
-        scannedEmails: securityState.scannedEmails.length,
-        pipelines: securityState.pipelines.length,
+        vaultItems: visibleVaultItems.length,
+        scannedEmails: visibleEmails.length,
+        pipelines: bucket.pipelines.length,
       },
     });
   } catch (err: any) {
@@ -3708,52 +4777,58 @@ app.post('/api/skyguard/assistant/chat', async (req: Request, res: Response) => 
   }
 });
 
-app.get('/api/skyguard/assistant/messages', (_req: Request, res: Response) => {
+app.get('/api/skyguard/assistant/messages', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
   res.json({
     success: true,
-    messages: securityState.assistantMessages,
+    messages: getUserAssistantMessages(bucket, authUser.id),
   });
 });
 
-app.delete('/api/skyguard/assistant/messages', (_req: Request, res: Response) => {
-  securityState.assistantMessages = [
-    {
-      role: 'assistant',
-      content:
-        'SkyGuard Business Protection Intelligence initialized. Ask about open security findings, saved vault documents, email scan results, compliance posture, or saved pipelines.',
-      timestamp: new Date().toISOString(),
-    },
-  ];
+app.delete('/api/skyguard/assistant/messages', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  bucket.assistantMessagesByUser[authUser.id] = defaultAssistantWelcome();
   persistSecurityState();
   res.json({
     success: true,
-    messages: securityState.assistantMessages,
+    messages: bucket.assistantMessagesByUser[authUser.id],
   });
 });
 
-app.get('/api/skyguard/workspace-state', (_req: Request, res: Response) => {
+app.get('/api/skyguard/workspace-state', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
   res.json({
     success: true,
-    workspaceUiState: securityState.workspaceUiState || {},
+    workspaceUiState: getUserWorkspaceUiState(bucket, authUser.id),
   });
 });
 
 app.put('/api/skyguard/workspace-state', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
   const incoming = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
-  securityState.workspaceUiState = {
-    ...(securityState.workspaceUiState || {}),
+  const current = getUserWorkspaceUiState(bucket, authUser.id);
+  const next = {
+    ...current,
     ...incoming,
     updatedAt: new Date().toISOString(),
   };
+  bucket.workspaceUiStateByUser[authUser.id] = next;
   persistSecurityState();
   res.json({
     success: true,
-    workspaceUiState: securityState.workspaceUiState,
+    workspaceUiState: next,
   });
 });
 
-app.get('/api/skyguard/files', (_req: Request, res: Response) => {
-  const files = securityState.vaultItems.map((v) => ({
+app.get('/api/skyguard/files', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  const visibleItems = bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser));
+  const files = visibleItems.map((v) => ({
     id: v.id,
     filename: v.fileName || v.title,
     title: v.title,
@@ -3784,13 +4859,18 @@ app.get('/api/skyguard/files', (_req: Request, res: Response) => {
 });
 
 app.post('/api/skyguard/files/analyze', skyguardMulter.array('files', 20), async (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const uploadedFiles = (req.files as Express.Multer.File[]) || [];
   if (!uploadedFiles.length) {
     return res.status(400).json({ success: false, error: 'At least one file is required in multipart field "files".' });
   }
 
   const ai = getServerGeminiClient();
-  const uploader = (req as any).authUser?.email || 'Operator';
+  const uploader = authUser.email || authUser.id;
+  const ownedVaultItems = bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser));
   const results: any[] = [];
 
   fs.mkdirSync(VAULT_UPLOAD_DIR, { recursive: true });
@@ -3798,7 +4878,7 @@ app.post('/api/skyguard/files/analyze', skyguardMulter.array('files', 20), async
   for (const file of uploadedFiles) {
     const fileBuffer = file.buffer;
     const sha256Hash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
-    const existingDuplicate = securityState.vaultItems.find((v) => v.sha256Hash === sha256Hash);
+    const existingDuplicate = ownedVaultItems.find((v) => v.sha256Hash === sha256Hash);
     const itemId = `vault_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const diskFilePath = path.join(VAULT_UPLOAD_DIR, `${itemId}.bin`);
     fs.writeFileSync(diskFilePath, fileBuffer);
@@ -3825,6 +4905,8 @@ app.post('/api/skyguard/files/analyze', skyguardMulter.array('files', 20), async
     const newItem: VaultRecord = {
       id: itemId,
       workspaceId: 'workspace_123',
+      tenantId: authUser.tenantId,
+      ownerId: authUser.id,
       title: file.originalname,
       type: inferredType,
       fileName: file.originalname,
@@ -3850,12 +4932,12 @@ app.post('/api/skyguard/files/analyze', skyguardMulter.array('files', 20), async
       uploadedBy: uploader,
     };
 
-    const digestSummary = digestVaultItemIntoScreens(newItem, false);
+    const digestSummary = digestVaultItemIntoScreens(bucket, newItem, false);
     if (threatIntel.status === 'MALICIOUS_DETECTED') {
       newItem.monitoringStatus = 'QUARANTINED';
       newItem.dlpFindings.unshift('External Threat Intel (VirusTotal) flagged hash as malicious');
     }
-    securityState.vaultItems.unshift(newItem);
+    bucket.vaultItems.unshift(newItem);
 
     let aiSummary: string | null = null;
     if (ai && extracted && !extracted.startsWith('Image artifact (')) {
@@ -3913,7 +4995,7 @@ app.post('/api/skyguard/files/analyze', skyguardMulter.array('files', 20), async
     });
   }
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_files_${Date.now()}`,
     workspaceId: 'workspace_123',
     userId: uploader,
@@ -3932,15 +5014,22 @@ app.post('/api/skyguard/files/analyze', skyguardMulter.array('files', 20), async
   });
 });
 
-app.get('/api/skyguard/email/scanned', (_req: Request, res: Response) => {
+app.get('/api/skyguard/email/scanned', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  const visibleEmails = bucket.scannedEmails.filter((e) => canAccessUserOwnedItem(e, authUser));
   res.json({
     success: true,
-    count: securityState.scannedEmails.length,
-    emails: securityState.scannedEmails,
+    count: visibleEmails.length,
+    emails: visibleEmails,
   });
 });
 
 app.post('/api/skyguard/email/sync-gmail', async (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const accessToken = String(req.headers['x-google-access-token'] || '').trim();
   if (!accessToken) {
     return res.status(401).json({
@@ -3976,8 +5065,9 @@ app.post('/api/skyguard/email/sync-gmail', async (req: Request, res: Response) =
     const messageRefs = Array.isArray(listData.messages) ? listData.messages.slice(0, 8) : [];
 
     fs.mkdirSync(VAULT_UPLOAD_DIR, { recursive: true });
-    const uploader = (req as any).authUser?.email || profile.emailAddress || 'Gmail Operator';
+    const uploader = authUser.email || profile.emailAddress || 'Gmail Operator';
     const newlyScanned: ScannedEmailRecord[] = [];
+    const ownedEmails = bucket.scannedEmails.filter((e) => canAccessUserOwnedItem(e, authUser));
 
     for (const ref of messageRefs) {
       const msgRes = await fetch(
@@ -4007,7 +5097,7 @@ app.post('/api/skyguard/email/sync-gmail', async (req: Request, res: Response) =
         .filter(Boolean)
         .join('\n');
 
-      const existingEmail = securityState.scannedEmails.find((e) => e.messageId === ref.id);
+      const existingEmail = ownedEmails.find((e) => e.messageId === ref.id);
       if (existingEmail) {
         newlyScanned.push(existingEmail);
         continue;
@@ -4022,6 +5112,8 @@ app.post('/api/skyguard/email/sync-gmail', async (req: Request, res: Response) =
       const newVaultItem: VaultRecord = {
         id: vaultItemId,
         workspaceId: 'workspace_123',
+        tenantId: authUser.tenantId,
+        ownerId: authUser.id,
         title: `Gmail: ${subject}`,
         type: 'email',
         fileName: `gmail_${ref.id}.eml`,
@@ -4042,12 +5134,14 @@ app.post('/api/skyguard/email/sync-gmail', async (req: Request, res: Response) =
         uploadedBy: uploader,
       };
 
-      digestVaultItemIntoScreens(newVaultItem, false);
-      securityState.vaultItems.unshift(newVaultItem);
+      digestVaultItemIntoScreens(bucket, newVaultItem, false);
+      bucket.vaultItems.unshift(newVaultItem);
 
       const scannedRecord: ScannedEmailRecord = {
         id: `eml_${crypto.randomBytes(3).toString('hex')}`,
         provider: 'gmail',
+        tenantId: authUser.tenantId,
+        ownerId: authUser.id,
         messageId: ref.id,
         from,
         subject,
@@ -4058,11 +5152,11 @@ app.post('/api/skyguard/email/sync-gmail', async (req: Request, res: Response) =
         vaultItemId,
         scannedAt: new Date().toISOString(),
       };
-      securityState.scannedEmails.unshift(scannedRecord);
+      bucket.scannedEmails.unshift(scannedRecord);
       newlyScanned.push(scannedRecord);
     }
 
-    securityState.auditLogs.unshift({
+    bucket.auditLogs.unshift({
       id: `audit_gmail_${Date.now()}`,
       workspaceId: 'workspace_123',
       userId: uploader,
@@ -4074,12 +5168,13 @@ app.post('/api/skyguard/email/sync-gmail', async (req: Request, res: Response) =
     });
     persistSecurityState();
 
+    const updatedVisibleEmails = bucket.scannedEmails.filter((e) => canAccessUserOwnedItem(e, authUser));
     return res.json({
       success: true,
       profileEmail: profile.emailAddress,
       messagesTotal: profile.messagesTotal,
       scannedCount: newlyScanned.length,
-      emails: securityState.scannedEmails,
+      emails: updatedVisibleEmails,
     });
   } catch (err: any) {
     console.error('[SkyGuard Gmail Sync Error]:', err);
@@ -4091,12 +5186,16 @@ app.post('/api/skyguard/email/sync-gmail', async (req: Request, res: Response) =
 });
 
 app.post('/api/skyguard/email/analyze', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { subject = '', from = '', body = '' } = req.body || {};
   if (!String(subject).trim() && !String(body).trim()) {
     return res.status(400).json({ success: false, error: 'Email subject or body content is required.' });
   }
 
-  const uploader = (req as any).authUser?.email || 'Operator';
+  const uploader = authUser.email || authUser.id;
   const rawEml = [
     from ? `From: ${String(from).trim()}` : 'From: external-sender@unverified.example',
     `Subject: ${String(subject).trim() || '(Manual Email Inspection)'}`,
@@ -4115,6 +5214,8 @@ app.post('/api/skyguard/email/analyze', (req: Request, res: Response) => {
   const newVaultItem: VaultRecord = {
     id: vaultItemId,
     workspaceId: 'workspace_123',
+    tenantId: authUser.tenantId,
+    ownerId: authUser.id,
     title: `Email Inspection: ${String(subject).trim() || from || 'Raw Email'}`,
     type: 'email',
     fileName: `${vaultItemId}.eml`,
@@ -4135,12 +5236,14 @@ app.post('/api/skyguard/email/analyze', (req: Request, res: Response) => {
     uploadedBy: uploader,
   };
 
-  const digestSummary = digestVaultItemIntoScreens(newVaultItem, false);
-  securityState.vaultItems.unshift(newVaultItem);
+  const digestSummary = digestVaultItemIntoScreens(bucket, newVaultItem, false);
+  bucket.vaultItems.unshift(newVaultItem);
 
   const scannedRecord: ScannedEmailRecord = {
     id: `eml_${crypto.randomBytes(3).toString('hex')}`,
     provider: 'manual_eml',
+    tenantId: authUser.tenantId,
+    ownerId: authUser.id,
     messageId: vaultItemId,
     from: String(from).trim() || 'external-sender@unverified.example',
     subject: String(subject).trim() || '(Manual Email Inspection)',
@@ -4151,18 +5254,23 @@ app.post('/api/skyguard/email/analyze', (req: Request, res: Response) => {
     vaultItemId,
     scannedAt: new Date().toISOString(),
   };
-  securityState.scannedEmails.unshift(scannedRecord);
+  bucket.scannedEmails.unshift(scannedRecord);
   persistSecurityState();
 
+  const updatedVisibleEmails = bucket.scannedEmails.filter((e) => canAccessUserOwnedItem(e, authUser));
   return res.status(201).json({
     success: true,
     email: scannedRecord,
-    emails: securityState.scannedEmails,
+    emails: updatedVisibleEmails,
     digestSummary,
   });
 });
 
 app.post('/api/skyguard/application/inventory', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const rootDir = process.cwd();
   const srcFiles = collectSourceFiles(path.join(rootDir, 'src'), rootDir);
   const pkgRaw = fs.existsSync(path.join(rootDir, 'package.json'))
@@ -4187,17 +5295,18 @@ app.post('/api/skyguard/application/inventory', (req: Request, res: Response) =>
   const geminiConfigured = Boolean((process.env.GEMINI_API_KEY || '').trim());
   const firebaseConfigured = fs.existsSync(path.join(rootDir, 'firebase-applet-config.json'));
   const diskStorePresent = fs.existsSync(SECURITY_STATE_FILE);
+  const ownedVaultCount = bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser)).length;
 
   const verificationMatrix = [
     {
       component: 'Persistent State & File Enclave Disk',
       status: diskStorePresent ? 'VERIFIED' : 'FAILED',
-      evidence: `${SECURITY_STATE_FILE} (${securityState.vaultItems.length} vault records)`,
+      evidence: `Isolated Tenant Enclave (${ownedVaultCount} scoped vault records)`,
     },
     {
       component: 'Express Full-Stack API & Auth Guard',
       status: routeMatches.length > 0 ? 'VERIFIED' : 'UNVERIFIED',
-      evidence: `${routeMatches.length} discovered HTTP routes with scrypt + bearer session middleware`,
+      evidence: `${routeMatches.length} discovered HTTP routes with scrypt + HttpOnly cookie session middleware`,
     },
     {
       component: 'Google Workspace OAuth (gmail.readonly)',
@@ -4216,17 +5325,16 @@ app.post('/api/skyguard/application/inventory', (req: Request, res: Response) =>
     },
   ];
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_inv_${Date.now()}`,
     workspaceId: 'workspace_123',
-    userId: (req as any).authUser?.email || 'Operator',
+    userId: authUser.email || 'Operator',
     action: 'APPLICATION_INVENTORY_SCANNED',
     entity: 'application_repository',
     entityId: 'skyguard_root',
     createdAt: new Date().toISOString(),
     metadata: { sourceFiles: srcFiles.length, routes: routeMatches.length, dependencies: dependencies.length },
   });
-  persistSecurityState();
 
   const inventoryReportPayload = {
     success: true,
@@ -4246,28 +5354,36 @@ app.post('/api/skyguard/application/inventory', (req: Request, res: Response) =>
     verificationMatrix,
   };
 
-  securityState.inventoryReport = inventoryReportPayload;
+  bucket.inventoryReport = inventoryReportPayload;
   persistSecurityState();
 
   return res.json(inventoryReportPayload);
 });
 
-app.get('/api/skyguard/application/inventory', (_req: Request, res: Response) => {
+app.get('/api/skyguard/application/inventory', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
   res.json({
     success: true,
-    report: securityState.inventoryReport || null,
+    report: bucket.inventoryReport || null,
   });
 });
 
-app.get('/api/skyguard/pipelines', (_req: Request, res: Response) => {
+app.get('/api/skyguard/pipelines', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
   res.json({
     success: true,
-    count: securityState.pipelines.length,
-    pipelines: securityState.pipelines,
+    count: bucket.pipelines.length,
+    pipelines: bucket.pipelines,
   });
 });
 
 app.post('/api/skyguard/pipelines', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const name = typeof req.body?.name === 'string' && req.body.name.trim()
     ? req.body.name.trim()
     : 'Business Protection Workflow';
@@ -4281,7 +5397,7 @@ app.post('/api/skyguard/pipelines', (req: Request, res: Response) => {
 
   const nowIso = new Date().toISOString();
   const pipelineId = `pipe_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
-  const creator = (req as any).authUser?.email || 'Operator';
+  const creator = authUser.email || 'Operator';
 
   const pipeline: SkyGuardPipelineRecord = {
     id: pipelineId,
@@ -4292,8 +5408,8 @@ app.post('/api/skyguard/pipelines', (req: Request, res: Response) => {
     createdBy: creator,
   };
 
-  securityState.pipelines.unshift(pipeline);
-  securityState.auditLogs.unshift({
+  bucket.pipelines.unshift(pipeline);
+  bucket.auditLogs.unshift({
     id: `audit_pipe_${Date.now()}`,
     workspaceId: 'workspace_123',
     userId: creator,
@@ -4310,22 +5426,28 @@ app.post('/api/skyguard/pipelines', (req: Request, res: Response) => {
     id: pipeline.id,
     name: pipeline.name,
     pipeline,
-    pipelines: securityState.pipelines,
+    pipelines: bucket.pipelines,
   });
 });
 
 app.delete('/api/skyguard/pipelines/:id', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { id } = req.params;
-  const idx = securityState.pipelines.findIndex((p) => p.id === id);
+  const idx = bucket.pipelines.findIndex((p) => p.id === id);
   if (idx === -1) {
     return res.status(404).json({ success: false, error: 'Pipeline not found.' });
   }
-  const [removed] = securityState.pipelines.splice(idx, 1);
+  const [removed] = bucket.pipelines.splice(idx, 1);
   persistSecurityState();
-  return res.json({ success: true, removedId: removed.id, pipelines: securityState.pipelines });
+  return res.json({ success: true, removedId: removed.id, pipelines: bucket.pipelines });
 });
 
 async function runPipelineStagesFromIndex(
+  bucket: TenantBucket,
+  authUser: any,
   pipeline: SkyGuardPipelineRecord,
   run: PipelineRunRecord,
   startIndex: number,
@@ -4334,6 +5456,7 @@ async function runPipelineStagesFromIndex(
 ): Promise<PipelineRunRecord> {
   const ai = getServerGeminiClient();
   const enabledNodes = pipeline.nodes.filter((n) => n.enabled);
+  const visibleVaultItems = bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser));
 
   for (let i = startIndex; i < enabledNodes.length; i++) {
     const node = enabledNodes[i];
@@ -4361,10 +5484,10 @@ async function runPipelineStagesFromIndex(
         d.setAuthTag(tag);
         const dec = Buffer.concat([d.update(ct), d.final()]).toString('utf8');
 
-        const openCrit = securityState.findings.filter(
+        const openCrit = bucket.findings.filter(
           (f) => f.status !== 'resolved' && (f.severity === 'critical' || f.severity === 'high')
         ).length;
-        const quarantinedFiles = securityState.vaultItems.filter(
+        const quarantinedFiles = visibleVaultItems.filter(
           (v) => v.monitoringStatus === 'QUARANTINED'
         ).length;
 
@@ -4396,7 +5519,7 @@ async function runPipelineStagesFromIndex(
                 role: 'user',
                 parts: [
                   {
-                    text: `Briefly summarize operational risk in 2 sentences given: ${securityState.findings.filter((f) => f.status !== 'resolved').length} open findings, ${securityState.vaultItems.length} vault files, ${securityState.alerts.filter((a) => a.status !== 'resolved').length} open alerts.`,
+                    text: `Briefly summarize operational risk in 2 sentences given: ${bucket.findings.filter((f) => f.status !== 'resolved').length} open findings, ${visibleVaultItems.length} vault files, ${bucket.alerts.filter((a) => a.status !== 'resolved').length} open alerts.`,
                   },
                 ],
               },
@@ -4449,7 +5572,7 @@ async function runPipelineStagesFromIndex(
       }
       case 'notification': {
         const eventId = `evt_pipe_${Date.now()}`;
-        securityState.events.unshift({
+        bucket.events.unshift({
           id: eventId,
           workspaceId: 'workspace_123',
           type: 'workflow_event',
@@ -4476,7 +5599,7 @@ async function runPipelineStagesFromIndex(
         const merkle = crypto
           .createHash('sha256')
           .update(
-            `${pipeline.id}:${node.id}:${securityState.vaultItems.length}:${securityState.auditLogs.length}:${now}`
+            `${pipeline.id}:${node.id}:${visibleVaultItems.length}:${bucket.auditLogs.length}:${now}`
           )
           .digest('hex');
         run.results.push({
@@ -4500,14 +5623,20 @@ async function runPipelineStagesFromIndex(
 }
 
 app.get('/api/skyguard/pipelines/runs', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
   const pipelineId = typeof req.query?.pipelineId === 'string' ? req.query.pipelineId : '';
   const runs = pipelineId
-    ? securityState.pipelineRuns.filter((r) => r.pipelineId === pipelineId)
-    : securityState.pipelineRuns;
+    ? bucket.pipelineRuns.filter((r) => r.pipelineId === pipelineId)
+    : bucket.pipelineRuns;
   res.json({ success: true, count: runs.length, runs: runs.slice(0, 50) });
 });
 
 app.post('/api/skyguard/pipelines/:id/execute', async (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { id } = req.params;
   if (req.body?.approved !== true) {
     return res.status(400).json({
@@ -4516,12 +5645,12 @@ app.post('/api/skyguard/pipelines/:id/execute', async (req: Request, res: Respon
     });
   }
 
-  const pipeline = securityState.pipelines.find((p) => p.id === id);
+  const pipeline = bucket.pipelines.find((p) => p.id === id);
   if (!pipeline) {
     return res.status(404).json({ success: false, error: 'Pipeline not found.' });
   }
 
-  const operator = (req as any).authUser?.email || 'Operator';
+  const operator = authUser.email || 'Operator';
   const run: PipelineRunRecord = {
     id: `run_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
     pipelineId: pipeline.id,
@@ -4534,9 +5663,9 @@ app.post('/api/skyguard/pipelines/:id/execute', async (req: Request, res: Respon
     pendingNode: null,
   };
 
-  await runPipelineStagesFromIndex(pipeline, run, 0, operator, false);
-  securityState.pipelineRuns.unshift(run);
-  securityState.auditLogs.unshift({
+  await runPipelineStagesFromIndex(bucket, authUser, pipeline, run, 0, operator, false);
+  bucket.pipelineRuns.unshift(run);
+  bucket.auditLogs.unshift({
     id: `audit_run_${Date.now()}`,
     workspaceId: 'workspace_123',
     userId: operator,
@@ -4553,13 +5682,17 @@ app.post('/api/skyguard/pipelines/:id/execute', async (req: Request, res: Respon
     runId: run.id,
     status: run.status,
     run,
-    runs: securityState.pipelineRuns.slice(0, 50),
+    runs: bucket.pipelineRuns.slice(0, 50),
   });
 });
 
 app.post('/api/skyguard/pipelines/runs/:runId/approve', async (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { runId } = req.params;
-  const run = securityState.pipelineRuns.find((r) => r.id === runId);
+  const run = bucket.pipelineRuns.find((r) => r.id === runId);
   if (!run) {
     return res.status(404).json({ success: false, error: 'Pipeline run not found.' });
   }
@@ -4567,7 +5700,7 @@ app.post('/api/skyguard/pipelines/runs/:runId/approve', async (req: Request, res
     return res.status(400).json({ success: false, error: 'Run is not waiting for human approval.' });
   }
 
-  const pipeline = securityState.pipelines.find((p) => p.id === run.pipelineId);
+  const pipeline = bucket.pipelines.find((p) => p.id === run.pipelineId);
   if (!pipeline) {
     return res.status(404).json({ success: false, error: 'Associated pipeline definition no longer exists.' });
   }
@@ -4575,18 +5708,17 @@ app.post('/api/skyguard/pipelines/runs/:runId/approve', async (req: Request, res
   const enabledNodes = pipeline.nodes.filter((n) => n.enabled);
   const pendingIdx = enabledNodes.findIndex((n) => n.id === run.pendingNode?.id);
   const resumeIdx = pendingIdx >= 0 ? pendingIdx : enabledNodes.length;
-  const operator = (req as any).authUser?.email || 'Operator';
+  const operator = authUser.email || 'Operator';
 
-  // Replace trailing awaiting marker on resume
   if (run.results.length && run.results[run.results.length - 1].status === 'AWAITING_HUMAN_APPROVAL') {
     run.results.pop();
   }
   run.humanApprovedBy = operator;
   run.status = 'RUNNING';
 
-  await runPipelineStagesFromIndex(pipeline, run, resumeIdx, operator, true);
+  await runPipelineStagesFromIndex(bucket, authUser, pipeline, run, resumeIdx, operator, true);
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_runapp_${Date.now()}`,
     workspaceId: 'workspace_123',
     userId: operator,
@@ -4601,17 +5733,21 @@ app.post('/api/skyguard/pipelines/runs/:runId/approve', async (req: Request, res
   return res.json({
     success: true,
     run,
-    runs: securityState.pipelineRuns.slice(0, 50),
+    runs: bucket.pipelineRuns.slice(0, 50),
   });
 });
 
 app.post('/api/skyguard/pipelines/runs/:runId/rollback', (req: Request, res: Response) => {
+  const authUser = requireWriteRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+
   const { runId } = req.params;
-  const run = securityState.pipelineRuns.find((r) => r.id === runId);
+  const run = bucket.pipelineRuns.find((r) => r.id === runId);
   if (!run) {
     return res.status(404).json({ success: false, error: 'Pipeline run not found.' });
   }
-  const operator = (req as any).authUser?.email || 'Operator';
+  const operator = authUser.email || 'Operator';
   run.status = 'ROLLED_BACK';
   run.pendingNode = null;
   run.finishedAt = new Date().toISOString();
@@ -4624,7 +5760,7 @@ app.post('/api/skyguard/pipelines/runs/:runId/rollback', (req: Request, res: Res
     executedAt: run.finishedAt,
   });
 
-  securityState.auditLogs.unshift({
+  bucket.auditLogs.unshift({
     id: `audit_rollback_${Date.now()}`,
     workspaceId: 'workspace_123',
     userId: operator,
@@ -4639,21 +5775,23 @@ app.post('/api/skyguard/pipelines/runs/:runId/rollback', (req: Request, res: Res
   return res.json({
     success: true,
     run,
-    runs: securityState.pipelineRuns.slice(0, 50),
+    runs: bucket.pipelineRuns.slice(0, 50),
   });
 });
 
 app.get('/api/skyguard/audit', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
   const query = typeof req.query?.search === 'string' ? req.query.search.trim().toLowerCase() : '';
   const logs = query
-    ? securityState.auditLogs.filter(
+    ? bucket.auditLogs.filter(
         (l) =>
           l.action.toLowerCase().includes(query) ||
           l.userId.toLowerCase().includes(query) ||
           l.entity.toLowerCase().includes(query) ||
           l.entityId.toLowerCase().includes(query)
       )
-    : securityState.auditLogs;
+    : bucket.auditLogs;
 
   res.json({
     success: true,
@@ -4663,13 +5801,18 @@ app.get('/api/skyguard/audit', (req: Request, res: Response) => {
 });
 
 app.get('/api/skyguard/knowledge/search', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
+  const visibleVaultItems = bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser));
+  const visibleEmails = bucket.scannedEmails.filter((e) => canAccessUserOwnedItem(e, authUser));
+
   const rawQuery = typeof req.query?.q === 'string' ? req.query.q.trim() : '';
   const terms = rawQuery
     .toLowerCase()
     .split(/\s+/)
     .filter((t) => t.length > 0);
 
-  const vaultMatches = securityState.vaultItems
+  const vaultMatches = visibleVaultItems
     .map((item) => {
       const haystack = `${item.title} ${item.fileName || ''} ${item.dlpStatus} ${item.dlpFindings.join(' ')} ${item.rawContent || item.contentSnippet}`.toLowerCase();
       const score = terms.length === 0 ? 1 : terms.reduce((acc, term) => acc + (haystack.includes(term) ? 1 : 0), 0);
@@ -4691,7 +5834,7 @@ app.get('/api/skyguard/knowledge/search', (req: Request, res: Response) => {
       timestamp: item.uploadedAt,
     }));
 
-  const emailMatches = securityState.scannedEmails
+  const emailMatches = visibleEmails
     .map((em) => {
       const haystack = `${em.subject} ${em.from} ${em.dlpStatus} ${em.snippet}`.toLowerCase();
       const score = terms.length === 0 ? 1 : terms.reduce((acc, term) => acc + (haystack.includes(term) ? 1 : 0), 0);
@@ -4720,28 +5863,37 @@ app.get('/api/skyguard/knowledge/search', (req: Request, res: Response) => {
   });
 });
 
-app.get('/api/skyguard/events', (_req: Request, res: Response) => {
+app.get('/api/skyguard/events', (req: Request, res: Response) => {
+  const authUser = getAuthUser(req);
+  const bucket = getTenantBucket(authUser);
   res.json({
     success: true,
-    count: securityState.events.length,
-    events: securityState.events.slice(0, 50),
+    count: bucket.events.length,
+    events: bucket.events.slice(0, 50),
   });
 });
 
-app.get('/api/skyguard/backup/export', (_req: Request, res: Response) => {
+app.get('/api/skyguard/backup/export', (req: Request, res: Response) => {
+  const authUser = requireAdminRole(req, res);
+  if (!authUser) return;
+  const bucket = getTenantBucket(authUser);
+  const visibleVaultItems = bucket.vaultItems.filter((v) => canAccessUserOwnedItem(v, authUser));
+  const visibleEmails = bucket.scannedEmails.filter((e) => canAccessUserOwnedItem(e, authUser));
+
   const sanitizedSnapshot = {
     exportedAt: new Date().toISOString(),
     version: securityState.version,
-    findings: securityState.findings,
-    alerts: securityState.alerts,
-    complianceFrameworks: securityState.complianceFrameworks,
-    pipelines: securityState.pipelines,
-    pipelineRuns: securityState.pipelineRuns,
-    scannedEmails: securityState.scannedEmails,
-    assistantMessages: securityState.assistantMessages,
-    workspaceUiState: securityState.workspaceUiState,
-    vaultItems: securityState.vaultItems.map(({ storedFilePath: _path, rawContent: _raw, ...meta }) => meta),
-    auditLogs: securityState.auditLogs.slice(0, 300),
+    tenantId: bucket.tenantId,
+    findings: bucket.findings,
+    alerts: bucket.alerts,
+    complianceFrameworks: bucket.complianceFrameworks,
+    pipelines: bucket.pipelines,
+    pipelineRuns: bucket.pipelineRuns,
+    scannedEmails: visibleEmails,
+    assistantMessages: getUserAssistantMessages(bucket, authUser.id),
+    workspaceUiState: getUserWorkspaceUiState(bucket, authUser.id),
+    vaultItems: visibleVaultItems.map(({ storedFilePath: _path, rawContent: _raw, ...meta }) => meta),
+    auditLogs: bucket.auditLogs.slice(0, 300),
   };
   res.setHeader('Content-Disposition', 'attachment; filename="skyguard-recovery-snapshot.json"');
   return res.json(sanitizedSnapshot);

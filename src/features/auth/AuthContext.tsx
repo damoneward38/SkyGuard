@@ -1,18 +1,26 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { UserProfile, UserRole, UserSession } from '../../types';
 import {
-  getAuthToken,
   setAuthToken,
   clearAuthToken,
+  setSessionAuthenticated,
+  isSessionAuthenticated,
   authFetch,
   skyguardApi,
 } from '../../services/skyguardApi';
+
+export interface BootstrapStatus {
+  needsBootstrap: boolean;
+  primaryAdminEmail: string | null;
+}
 
 interface AuthContextType {
   user: UserProfile | null;
   isAuthenticated: boolean;
   isLoading: boolean;
   sessions: UserSession[];
+  bootstrapStatus: BootstrapStatus | null;
+  refreshBootstrapStatus: () => Promise<void>;
   login: (email: string, password?: string, role?: UserRole) => Promise<boolean>;
   signup: (data: {
     name: string;
@@ -22,12 +30,15 @@ interface AuthContextType {
     plan?: 'basic' | 'pro' | 'enterprise' | 'whitelabel';
     role?: UserRole;
   }) => Promise<boolean>;
+  claimAdmin: (data: { name?: string; email: string; password: string }) => Promise<boolean>;
+  loginWithGoogleSso: (googleAccessToken: string) => Promise<boolean>;
+  launchSandboxDemo: (role?: UserRole) => Promise<boolean>;
   logout: () => void;
   switchRole: (role: UserRole) => void;
   updatePlan: (plan: 'basic' | 'pro' | 'enterprise' | 'whitelabel') => void;
   verifyEmail: (code: string) => Promise<boolean>;
   requestPasswordReset: (email: string) => Promise<boolean>;
-  completePasswordReset: (token: string, newPassword: string) => Promise<boolean>;
+  completePasswordReset: (token: string, newPassword: string, currentPassword?: string) => Promise<boolean>;
   toggleMfa: (enabled: boolean) => Promise<boolean>;
   revokeSession: (sessionId: string) => void;
   terminateOtherSessions: () => void;
@@ -70,93 +81,145 @@ const INITIAL_SESSIONS: UserSession[] = [
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-const REVOKED_SESSIONS_KEY = 'skyguard_revoked_sessions';
+const USER_SCOPED_LOCAL_KEYS = [
+  'skyguard_auth_user',
+  'skyguard_auth_token',
+  'skyguard_revoked_sessions',
+  'skyguard_workspaces',
+  'skyguard_active_workspace_id',
+  'skyguard_audit_logs',
+  'skyguard_whitelabel_settings',
+  'skyguard_operations_console',
+  'skyguard_identity_center',
+  'skyguard_reports_period',
+  'skyguard_platform_center',
+  'skyguard_automation_center',
+  'skyguard_compliance_center',
+];
 
-function readRevokedSessionIds(): string[] {
+function clearUserScopedLocalCaches(): void {
+  if (typeof window === 'undefined') return;
   try {
-    if (typeof window === 'undefined') return [];
-    const raw = localStorage.getItem(REVOKED_SESSIONS_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    for (const key of USER_SCOPED_LOCAL_KEYS) {
+      localStorage.removeItem(key);
+    }
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('skyguard_intel_')) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) {
+      localStorage.removeItem(k);
+    }
   } catch {
-    return [];
+    // ignore storage errors
   }
 }
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<UserProfile | null>(() => {
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [sessions, setSessions] = useState<UserSession[]>(INITIAL_SESSIONS);
+  const [revokedSessionIds, setRevokedSessionIds] = useState<string[]>([]);
+  const [bootstrapStatus, setBootstrapStatus] = useState<BootstrapStatus | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const activeUserIdRef = useRef<string | null>(null);
+
+  const applyAuthenticatedSession = useCallback((nextUser: UserProfile, token?: string, nextRevokedIds: string[] = []) => {
+    if (typeof window !== 'undefined') {
+      sessionStorage.removeItem('skyguard_logged_out');
+    }
+    if (activeUserIdRef.current && activeUserIdRef.current !== nextUser.id) {
+      clearUserScopedLocalCaches();
+    }
+    activeUserIdRef.current = nextUser.id;
+    if (token) {
+      setAuthToken(token);
+    } else {
+      setSessionAuthenticated(true);
+    }
+    const revokedSet = new Set(nextRevokedIds);
+    const activeList = INITIAL_SESSIONS.filter((s) => !revokedSet.has(s.id));
+    setRevokedSessionIds(nextRevokedIds);
+    setSessions(activeList);
+    setUser({ ...nextUser, activeSessions: activeList });
+  }, []);
+
+  const refreshBootstrapStatus = useCallback(async () => {
     try {
-      if (typeof window === 'undefined') return null;
-      if (sessionStorage.getItem('skyguard_logged_out') === 'true') {
-        return null;
-      }
-      if (!getAuthToken()) {
-        localStorage.removeItem('skyguard_auth_user');
-        return null;
-      }
-      const saved = localStorage.getItem('skyguard_auth_user');
-      if (saved) {
-        return JSON.parse(saved);
+      const res = await fetch('/api/auth/bootstrap-status', {
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'SkyGuard-Client' },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setBootstrapStatus({
+          needsBootstrap: Boolean(data?.needsBootstrap),
+          primaryAdminEmail: typeof data?.primaryAdminEmail === 'string' ? data.primaryAdminEmail : null,
+        });
       }
     } catch {
-      return null;
+      // ignore bootstrap status fetch hiccups
     }
-    return null;
-  });
-  const [sessions, setSessions] = useState<UserSession[]>(() => {
-    const revoked = new Set(readRevokedSessionIds());
-    return INITIAL_SESSIONS.filter((s) => !revoked.has(s.id));
-  });
-  const [isLoading, setIsLoading] = useState<boolean>(() => Boolean(typeof window !== 'undefined' && getAuthToken()));
+  }, []);
 
-  // Validate persisted bearer session against server on boot
+  // Validate HttpOnly cookie session & purge any legacy localStorage PII on boot
   useEffect(() => {
-    const token = getAuthToken();
-    if (!token) {
-      setIsLoading(false);
-      return;
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem('skyguard_auth_user');
+        localStorage.removeItem('skyguard_auth_token');
+        localStorage.removeItem('skyguard_revoked_sessions');
+        sessionStorage.removeItem('skyguard_auth_token');
+      } catch {
+        // ignore storage errors
+      }
     }
+
     let active = true;
+    void refreshBootstrapStatus();
+
+    if (typeof window !== 'undefined' && sessionStorage.getItem('skyguard_logged_out') === 'true') {
+      clearAuthToken();
+      setIsLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+
     authFetch('/api/auth/session')
       .then(async (res) => {
         if (!active) return;
-        if (res.status === 401 || res.status === 403) {
-          clearAuthToken();
-          localStorage.removeItem('skyguard_auth_user');
-          setUser(null);
-          return;
-        }
         if (!res.ok) {
+          clearAuthToken();
+          setUser(null);
           return;
         }
         const data = await res.json();
         if (data?.authenticated && data?.user) {
-          let nextSessions = INITIAL_SESSIONS;
+          setSessionAuthenticated(true);
+          let serverRevoked: string[] = [];
           try {
             const wsUi = await skyguardApi.getWorkspaceUiState();
-            const revokedFromServer = wsUi?.workspaceUiState?.revokedSessionIds;
-            if (Array.isArray(revokedFromServer)) {
-              localStorage.setItem(REVOKED_SESSIONS_KEY, JSON.stringify(revokedFromServer));
-              const revokedSet = new Set(revokedFromServer);
-              nextSessions = INITIAL_SESSIONS.filter((s) => !revokedSet.has(s.id));
-            } else {
-              const localRevoked = new Set(readRevokedSessionIds());
-              nextSessions = INITIAL_SESSIONS.filter((s) => !localRevoked.has(s.id));
+            if (Array.isArray(wsUi?.workspaceUiState?.revokedSessionIds)) {
+              serverRevoked = wsUi.workspaceUiState.revokedSessionIds;
             }
           } catch {
-            const localRevoked = new Set(readRevokedSessionIds());
-            nextSessions = INITIAL_SESSIONS.filter((s) => !localRevoked.has(s.id));
+            // ignore workspace UI state load error
           }
-          setSessions(nextSessions);
-          setUser({ ...data.user, activeSessions: nextSessions });
+          if (!active) return;
+          applyAuthenticatedSession(data.user, undefined, serverRevoked);
         } else {
           clearAuthToken();
-          localStorage.removeItem('skyguard_auth_user');
           setUser(null);
         }
       })
       .catch(() => {
-        // Keep optimistic saved state if transient network hiccup occurs during boot
+        if (active) {
+          clearAuthToken();
+          setUser(null);
+        }
       })
       .finally(() => {
         if (active) setIsLoading(false);
@@ -165,16 +228,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => {
       active = false;
     };
-  }, []);
-
-  useEffect(() => {
-    if (user) {
-      localStorage.setItem('skyguard_auth_user', JSON.stringify(user));
-      sessionStorage.removeItem('skyguard_logged_out');
-    } else {
-      localStorage.removeItem('skyguard_auth_user');
-    }
-  }, [user]);
+  }, [applyAuthenticatedSession, refreshBootstrapStatus]);
 
   const login = async (email: string, password?: string, role: UserRole = 'owner'): Promise<boolean> => {
     setIsLoading(true);
@@ -182,16 +236,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SkyGuard-Client',
+        },
         body: JSON.stringify({ email, password, role }),
       });
       const data = await res.json();
       if (!res.ok || !data.success || !data.token || !data.user) {
         throw new Error(data.error || `Authentication failed (${res.status})`);
       }
-      setAuthToken(data.token);
-      setUser({ ...data.user, activeSessions: INITIAL_SESSIONS });
-      setSessions(INITIAL_SESSIONS);
+      applyAuthenticatedSession(data.user, data.token, []);
       return true;
     } finally {
       setIsLoading(false);
@@ -211,16 +267,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const res = await fetch('/api/auth/signup', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SkyGuard-Client',
+        },
         body: JSON.stringify(data),
       });
       const json = await res.json();
       if (res.ok && json.success && json.user) {
-        if (json.token) {
-          setAuthToken(json.token);
-        }
-        setUser({ ...json.user, activeSessions: INITIAL_SESSIONS });
-        setSessions(INITIAL_SESSIONS);
+        applyAuthenticatedSession(json.user, json.token, []);
         return true;
       }
       throw new Error(json.error || 'Failed to provision tenant enclave.');
@@ -229,22 +285,107 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const claimAdmin = async (data: { name?: string; email: string; password: string }): Promise<boolean> => {
+    setIsLoading(true);
+    sessionStorage.removeItem('skyguard_logged_out');
+    try {
+      const res = await fetch('/api/auth/claim-admin', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SkyGuard-Client',
+        },
+        body: JSON.stringify(data),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success || !json.user) {
+        throw new Error(json.error || 'Failed to initialize primary administrator.');
+      }
+      applyAuthenticatedSession(json.user, json.token, []);
+      setBootstrapStatus({ needsBootstrap: false, primaryAdminEmail: json.user.email });
+      return true;
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const loginWithGoogleSso = async (googleAccessToken: string): Promise<boolean> => {
+    setIsLoading(true);
+    sessionStorage.removeItem('skyguard_logged_out');
+    try {
+      const res = await fetch('/api/auth/sso-google', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SkyGuard-Client',
+        },
+        body: JSON.stringify({ googleAccessToken }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success || !json.user) {
+        throw new Error(json.error || 'Google SSO authentication failed.');
+      }
+      applyAuthenticatedSession(json.user, json.token, []);
+      void refreshBootstrapStatus();
+      return true;
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const launchSandboxDemo = async (role: UserRole = 'owner'): Promise<boolean> => {
+    setIsLoading(true);
+    sessionStorage.removeItem('skyguard_logged_out');
+    try {
+      const res = await fetch('/api/auth/demo-sandbox', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SkyGuard-Client',
+        },
+        body: JSON.stringify({ role }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success || !json.user) {
+        throw new Error(json.error || 'Failed to launch isolated evaluation sandbox.');
+      }
+      applyAuthenticatedSession(json.user, json.token, []);
+      return true;
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const logout = () => {
     authFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     clearAuthToken();
-    localStorage.removeItem('skyguard_auth_user');
-    sessionStorage.setItem('skyguard_logged_out', 'true');
+    clearUserScopedLocalCaches();
+    activeUserIdRef.current = null;
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem('skyguard_logged_out', 'true');
+    }
+    setSessions(INITIAL_SESSIONS);
+    setRevokedSessionIds([]);
     setUser(null);
   };
 
   const switchRole = (role: UserRole) => {
-    if (user) {
-      setUser({ ...user, role });
-      authFetch('/api/auth/role', {
-        method: 'POST',
-        body: JSON.stringify({ role }),
-      }).catch(() => {});
-    }
+    if (!user) return;
+    authFetch('/api/auth/role', {
+      method: 'POST',
+      body: JSON.stringify({ role }),
+    })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data?.success && data?.user?.role) {
+          setUser((prev) => (prev ? { ...prev, role: data.user.role } : prev));
+        }
+      })
+      .catch(() => {});
   };
 
   const updatePlan = (plan: 'basic' | 'pro' | 'enterprise' | 'whitelabel') => {
@@ -278,7 +419,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const res = await fetch('/api/auth/forgot-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SkyGuard-Client',
+        },
         body: JSON.stringify({ email }),
       });
       return res.ok;
@@ -287,15 +432,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const completePasswordReset = async (token: string, newPassword: string): Promise<boolean> => {
+  const completePasswordReset = async (
+    token: string,
+    newPassword: string,
+    currentPassword?: string
+  ): Promise<boolean> => {
     setIsLoading(true);
     try {
-      const res = await fetch('/api/auth/reset-password', {
+      const res = await authFetch('/api/auth/reset-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token, newPassword }),
+        body: JSON.stringify({ token, newPassword, currentPassword }),
       });
-      return res.ok;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `Password rotation rejected (${res.status})`);
+      }
+      return true;
     } finally {
       setIsLoading(false);
     }
@@ -318,21 +470,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const persistRevokedSessions = (ids: string[]) => {
-    try {
-      localStorage.setItem(REVOKED_SESSIONS_KEY, JSON.stringify(ids));
-    } catch {
-      // ignore storage errors
-    }
-    if (getAuthToken()) {
+    setRevokedSessionIds(ids);
+    if (isSessionAuthenticated()) {
       skyguardApi.saveWorkspaceUiState({ revokedSessionIds: ids }).catch(() => {});
     }
   };
 
   const revokeSession = (sessionId: string) => {
     setSessions((prev) => prev.filter((s) => s.id !== sessionId));
-    const nextRevoked = Array.from(new Set([...readRevokedSessionIds(), sessionId]));
+    const nextRevoked = Array.from(new Set([...revokedSessionIds, sessionId]));
     persistRevokedSessions(nextRevoked);
-    if (getAuthToken()) {
+    if (isSessionAuthenticated()) {
       skyguardApi
         .postAuditRecord({
           action: 'SESSION_REVOKED',
@@ -347,9 +495,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const terminateOtherSessions = () => {
     const otherIds = INITIAL_SESSIONS.filter((s) => !s.isCurrent).map((s) => s.id);
     setSessions((prev) => prev.filter((s) => s.isCurrent));
-    const nextRevoked = Array.from(new Set([...readRevokedSessionIds(), ...otherIds]));
+    const nextRevoked = Array.from(new Set([...revokedSessionIds, ...otherIds]));
     persistRevokedSessions(nextRevoked);
-    if (getAuthToken()) {
+    if (isSessionAuthenticated()) {
       skyguardApi
         .postAuditRecord({
           action: 'ALL_REMOTE_SESSIONS_TERMINATED',
@@ -395,8 +543,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isAuthenticated: !!user,
         isLoading,
         sessions,
+        bootstrapStatus,
+        refreshBootstrapStatus,
         login,
         signup,
+        claimAdmin,
+        loginWithGoogleSso,
+        launchSandboxDemo,
         logout,
         switchRole,
         updatePlan,

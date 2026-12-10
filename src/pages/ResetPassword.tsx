@@ -1,14 +1,16 @@
 import React, { useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { KeyRound, Lock, ArrowRight, CheckCircle2, ShieldCheck } from 'lucide-react';
+import { KeyRound, Lock, ArrowRight, CheckCircle2, ShieldAlert } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 
 export default function ResetPassword() {
   const [searchParams] = useSearchParams();
-  const token = searchParams.get('token') || 'tk_rec_8910482_live';
-  const { completePasswordReset } = useAuth();
+  const initialToken = searchParams.get('token') || '';
+  const { isAuthenticated, completePasswordReset } = useAuth();
   const navigate = useNavigate();
 
+  const [token, setToken] = useState(initialToken);
+  const [currentPassword, setCurrentPassword] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -17,6 +19,10 @@ export default function ResetPassword() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!token.trim() && (!isAuthenticated || !currentPassword)) {
+      setError('A valid recovery token (or active session with current passphrase) is required.');
+      return;
+    }
     if (password.length < 8) {
       setError('Password must be at least 8 characters long.');
       return;
@@ -28,9 +34,14 @@ export default function ResetPassword() {
 
     setError(null);
     setIsSubmitting(true);
-    await completePasswordReset(token, password);
-    setIsSubmitting(false);
-    setIsSuccess(true);
+    try {
+      await completePasswordReset(token.trim(), password, currentPassword || undefined);
+      setIsSuccess(true);
+    } catch (err: any) {
+      setError(err?.message || 'Unable to rotate passphrase.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -58,7 +69,7 @@ export default function ResetPassword() {
                 Password Rotated Successfully
               </h3>
               <p className="text-xs text-slate-600 leading-relaxed font-sans">
-                Your new sovereign credentials have been committed to the Zero-Trust KMS directory. All prior bearer sessions have been safely invalidated.
+                Your new sovereign credentials have been committed to the Zero-Trust directory. All prior active sessions have been invalidated.
               </p>
 
               <button
@@ -71,14 +82,46 @@ export default function ResetPassword() {
             </div>
           ) : (
             <form onSubmit={handleSubmit} className="space-y-4">
-              <div className="p-3 bg-blue-50 rounded-xl border border-blue-200 text-xs font-mono text-blue-900 flex items-center justify-between">
-                <span>Verified Token:</span>
-                <span className="font-bold">{token}</span>
-              </div>
-
               {error && (
-                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
-                  {error}
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 flex-shrink-0" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              {!initialToken && isAuthenticated ? (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Current Enclave Passphrase
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="password"
+                      required
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                      placeholder="Verify current passphrase"
+                      className="w-full pl-9 pr-3 py-2.5 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 focus:outline-none focus:border-blue-500 font-sans"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Single-Use Recovery Token
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      required
+                      value={token}
+                      onChange={(e) => setToken(e.target.value)}
+                      placeholder="Paste single-use recovery token"
+                      className="w-full pl-9 pr-3 py-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs font-mono text-slate-900 focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
                 </div>
               )}
 
@@ -91,9 +134,10 @@ export default function ResetPassword() {
                   <input
                     type="password"
                     required
+                    minLength={8}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Minimum 12 characters recommended"
+                    placeholder="Minimum 8 characters (12+ recommended)"
                     className="w-full pl-9 pr-3 py-2.5 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 focus:outline-none focus:border-blue-500 font-sans"
                   />
                 </div>
@@ -108,6 +152,7 @@ export default function ResetPassword() {
                   <input
                     type="password"
                     required
+                    minLength={8}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="Re-enter password"
@@ -124,7 +169,7 @@ export default function ResetPassword() {
                 {isSubmitting ? (
                   <>
                     <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                    <span>Rotating Cryptographic KMS Key...</span>
+                    <span>Rotating Cryptographic Passphrase...</span>
                   </>
                 ) : (
                   <>

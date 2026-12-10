@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { KeyRound, Mail, ArrowRight, CheckCircle2, ShieldCheck, ArrowLeft } from 'lucide-react';
+import { KeyRound, Mail, ArrowRight, CheckCircle2, ArrowLeft } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 
 export default function ForgotPassword() {
@@ -13,7 +13,7 @@ export default function ForgotPassword() {
     e.preventDefault();
     if (!email) return;
     setIsSubmitting(true);
-    await requestPasswordReset(email);
+    await requestPasswordReset(email.trim());
     setIsSubmitting(false);
     setIsSubmitted(true);
   };
@@ -40,24 +40,23 @@ export default function ForgotPassword() {
                 <CheckCircle2 className="w-6 h-6" />
               </div>
               <h3 className="text-base font-bold text-slate-900">
-                Recovery Link Dispatched
+                Recovery Request Recorded
               </h3>
               <p className="text-xs text-slate-600 leading-relaxed font-sans">
-                If an authorized sovereign enclave identity matches <strong className="font-mono text-slate-900">{email}</strong>, a cryptographically signed reset token has been sent.
+                If an authorized sovereign enclave identity matches <strong className="font-mono text-slate-900">{email}</strong>, a single-use cryptographic reset token has been generated with a 15-minute expiration window.
               </p>
-              
+
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-[11px] font-mono text-left space-y-1 text-slate-600">
-                <div>Enclave Token: <span className="text-blue-600">tk_rec_8910482_live</span></div>
-                <div>Status: <span className="text-green-600 font-bold">DISPATCHED VIA SMTP/TLS</span></div>
-                <div>TTL Expiration: 15 minutes</div>
+                <div>Status: <span className="text-green-600 font-bold">QUEUED FOR AUTHORIZED DELIVERY</span></div>
+                <div>TTL Expiration: 15 minutes (Single-Use)</div>
               </div>
 
               <div className="pt-2 flex flex-col gap-2">
                 <Link
-                  to="/reset-password?token=tk_rec_8910482_live"
+                  to="/reset-password"
                   className="w-full py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-sm"
                 >
-                  <span>Open Secure Password Reset Portal</span>
+                  <span>Enter Recovery Token in Reset Portal</span>
                   <ArrowRight className="w-4 h-4" />
                 </Link>
                 <Link
@@ -88,7 +87,7 @@ export default function ForgotPassword() {
               </div>
 
               <p className="text-[11px] text-slate-500 font-sans">
-                A single-use recovery token will be signed by our Hardware Security Module (HSM) and delivered to your inbox.
+                A single-use recovery token will be hashed and issued for your verified email without exposing secret credentials in responses.
               </p>
 
               <button
@@ -99,11 +98,11 @@ export default function ForgotPassword() {
                 {isSubmitting ? (
                   <>
                     <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                    <span>Generating Signed Recovery Token...</span>
+                    <span>Processing Recovery Request...</span>
                   </>
                 ) : (
                   <>
-                    <span>Send Password Reset Link</span>
+                    <span>Send Password Reset Request</span>
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}

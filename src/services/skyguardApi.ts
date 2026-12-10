@@ -9,38 +9,77 @@ import {
   VaultDigestSummary,
 } from '../types';
 
-const AUTH_TOKEN_KEY = 'skyguard_auth_token';
+const LEGACY_AUTH_TOKEN_KEY = 'skyguard_auth_token';
+
+let inMemoryAuthToken: string | null = null;
+let sessionCookieAuthenticated = false;
 
 export function getAuthToken(): string | null {
-  if (typeof window === 'undefined') return null;
-  return localStorage.getItem(AUTH_TOKEN_KEY) || sessionStorage.getItem(AUTH_TOKEN_KEY);
+  return inMemoryAuthToken;
 }
 
 export function setAuthToken(token: string): void {
-  if (typeof window === 'undefined') return;
-  localStorage.setItem(AUTH_TOKEN_KEY, token);
-  sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+  inMemoryAuthToken = token ? token.trim() : null;
+  sessionCookieAuthenticated = Boolean(inMemoryAuthToken);
+}
+
+export function setSessionAuthenticated(authenticated: boolean): void {
+  sessionCookieAuthenticated = authenticated;
+  if (!authenticated) {
+    inMemoryAuthToken = null;
+  }
+}
+
+export function isSessionAuthenticated(): boolean {
+  return Boolean(inMemoryAuthToken || sessionCookieAuthenticated);
 }
 
 export function clearAuthToken(): void {
+  inMemoryAuthToken = null;
+  sessionCookieAuthenticated = false;
   if (typeof window === 'undefined') return;
-  localStorage.removeItem(AUTH_TOKEN_KEY);
-  sessionStorage.removeItem(AUTH_TOKEN_KEY);
+  try {
+    localStorage.removeItem(LEGACY_AUTH_TOKEN_KEY);
+    sessionStorage.removeItem(LEGACY_AUTH_TOKEN_KEY);
+  } catch {
+    // ignore storage access issues
+  }
 }
 
 export function getAuthHeaders(extraHeaders?: HeadersInit): HeadersInit {
   const token = getAuthToken();
   return {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'SkyGuard-Client',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(extraHeaders || {}),
   };
 }
 
 export function authFetch(url: string, options?: RequestInit): Promise<Response> {
+  const isFormData = typeof FormData !== 'undefined' && options?.body instanceof FormData;
+  const token = getAuthToken();
+  const baseHeaders: Record<string, string> = {
+    'X-Requested-With': 'SkyGuard-Client',
+  };
+  if (!isFormData) {
+    baseHeaders['Content-Type'] = 'application/json';
+  }
+  if (token) {
+    baseHeaders['Authorization'] = `Bearer ${token}`;
+  }
+
+  const merged = new Headers(baseHeaders);
+  if (options?.headers) {
+    new Headers(options.headers).forEach((value, key) => {
+      merged.set(key, value);
+    });
+  }
+
   return fetch(url, {
     ...options,
-    headers: getAuthHeaders(options?.headers),
+    credentials: 'include',
+    headers: merged,
   });
 }
 
@@ -107,8 +146,15 @@ export const skyguardApi = {
 
   downloadVaultItem: async (id: string, fallbackFileName: string) => {
     const token = getAuthToken();
+    const headers: Record<string, string> = {
+      'X-Requested-With': 'SkyGuard-Client',
+    };
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
     const res = await fetch(`/api/vault/items/${encodeURIComponent(id)}/download`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      credentials: 'include',
+      headers,
     });
     if (!res.ok) {
       throw new Error(`Failed to download saved vault payload (${res.status})`);

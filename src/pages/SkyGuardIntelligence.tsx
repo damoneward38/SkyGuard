@@ -32,7 +32,8 @@ import {
   Play,
   RotateCcw,
 } from 'lucide-react';
-import { getAuthToken, skyguardApi } from '../services/skyguardApi';
+import { getAuthToken, isSessionAuthenticated, skyguardApi } from '../services/skyguardApi';
+import { useAuth } from '../hooks/useAuth';
 import { useSecurityData } from '../features/security/SecurityDataContext';
 import {
   initGmailAuth,
@@ -244,7 +245,9 @@ const navigation: { id: Page; label: string; icon: React.ComponentType<{ classNa
 async function skyguardRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getAuthToken();
   const isFormData = options.body instanceof FormData;
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'SkyGuard-Client',
+  };
 
   if (!isFormData) {
     headers['Content-Type'] = 'application/json';
@@ -261,6 +264,7 @@ async function skyguardRequest<T>(path: string, options: RequestInit = {}): Prom
 
   const response = await fetch(`${API}${path}`, {
     ...options,
+    credentials: 'include',
     headers,
   });
 
@@ -311,7 +315,9 @@ function severityPillClasses(severity: string): string {
 
 export default function SkyGuardIntelligence() {
   const location = useLocation();
+  const { user, isAuthenticated, isLoading: isAuthLoading } = useAuth();
   const { state: securityState, refresh: refreshSecurityData } = useSecurityData();
+  const prevUserIdRef = useRef<string | null>(null);
 
   const initialPage: Page = (() => {
     const params = new URLSearchParams(location.search);
@@ -488,6 +494,41 @@ export default function SkyGuardIntelligence() {
   }, [messages]);
 
   useEffect(() => {
+    if (isAuthLoading) return;
+    if (!isAuthenticated || !isSessionAuthenticated()) {
+      prevUserIdRef.current = null;
+      setFindings([]);
+      setPersistedFiles([]);
+      setFileResults([]);
+      setScannedEmails([]);
+      setSavedPipelines([]);
+      setPipelineRuns([]);
+      setAuditLogs([]);
+      setKnowledgeResults([]);
+      setSystemEvents([]);
+      return;
+    }
+
+    if (prevUserIdRef.current && prevUserIdRef.current !== (user?.id || null)) {
+      setFindings([]);
+      setPersistedFiles([]);
+      setFileResults([]);
+      setScannedEmails([]);
+      setSavedPipelines([]);
+      setPipelineRuns([]);
+      setAuditLogs([]);
+      setKnowledgeResults([]);
+      setSystemEvents([]);
+      setMessages([
+        {
+          role: 'assistant',
+          content:
+            'SkyGuard Business Protection Intelligence initialized. Ask about open security findings, saved vault documents, email scan results, compliance posture, or saved pipelines.',
+        },
+      ]);
+    }
+    prevUserIdRef.current = user?.id || null;
+
     refreshHealth();
     refreshIntegrations();
     refreshFindings();
@@ -503,8 +544,8 @@ export default function SkyGuardIntelligence() {
     refreshSystemEvents();
 
     const unsubscribe = initGmailAuth(
-      (user, token) => {
-        setGoogleEmail(user.email || user.displayName || 'Connected Google Account');
+      (gUser, token) => {
+        setGoogleEmail(gUser.email || gUser.displayName || 'Connected Google Account');
         setGmailTokenPresent(Boolean(token));
       },
       () => {
@@ -514,7 +555,7 @@ export default function SkyGuardIntelligence() {
     return () => {
       if (typeof unsubscribe === 'function') unsubscribe();
     };
-  }, []);
+  }, [isAuthLoading, isAuthenticated, user?.id]);
 
   async function refreshHealth() {
     try {
@@ -1184,8 +1225,15 @@ export default function SkyGuardIntelligence() {
     setNotice('');
     try {
       const token = getAuthToken();
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'SkyGuard-Client',
+      };
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
       const response = await fetch(`${API}/backup/export`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: 'include',
+        headers,
       });
       if (!response.ok) {
         const text = await response.text();

@@ -77,6 +77,27 @@ export const getConnectedGoogleUser = (): User | null => {
   }
 };
 
+export const connectGoogleSsoWithPopup = async (): Promise<{
+  user: User;
+  accessToken: string;
+}> => {
+  const auth = ensureFirebaseAuth();
+  const ssoProvider = new GoogleAuthProvider();
+  ssoProvider.addScope('email');
+  ssoProvider.addScope('profile');
+  isSigningIn = true;
+  try {
+    const result = await signInWithPopup(auth, ssoProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) {
+      throw new Error('Google SSO sign-in completed, but no verified access token was issued.');
+    }
+    return { user: result.user, accessToken: credential.accessToken };
+  } finally {
+    isSigningIn = false;
+  }
+};
+
 export const disconnectGmail = async (): Promise<void> => {
   cachedGmailAccessToken = null;
   try {

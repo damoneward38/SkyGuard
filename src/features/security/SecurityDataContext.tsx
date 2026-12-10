@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '../auth/AuthContext';
-import { authFetch, clearAuthToken, getAuthToken } from '../../services/skyguardApi';
+import { authFetch, clearAuthToken, isSessionAuthenticated } from '../../services/skyguardApi';
 import {
   initialSecurityFindings,
   initialProtectedAssets,
@@ -77,7 +77,7 @@ const seedState: SecurityState = {
 const SecurityDataContext = createContext<SecurityDataContextType | undefined>(undefined);
 
 export const SecurityDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { isAuthenticated, isLoading: isAuthLoading } = useAuth();
+  const { user, isAuthenticated, isLoading: isAuthLoading } = useAuth();
   const [state, setState] = useState<SecurityState>(seedState);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -89,7 +89,7 @@ export const SecurityDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
   }, []);
 
   const refresh = useCallback(async () => {
-    if (!getAuthToken()) return;
+    if (!isSessionAuthenticated()) return;
     setIsLoading(true);
     setError(null);
     try {
@@ -116,15 +116,15 @@ export const SecurityDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
   }, [setCurrentState]);
 
   useEffect(() => {
-    if (!isAuthLoading && isAuthenticated && getAuthToken()) {
+    if (!isAuthLoading && isAuthenticated && isSessionAuthenticated()) {
       void refresh();
     } else if (!isAuthLoading && !isAuthenticated) {
       setCurrentState(seedState);
     }
-  }, [isAuthLoading, isAuthenticated, refresh, setCurrentState]);
+  }, [isAuthLoading, isAuthenticated, user?.id, refresh, setCurrentState]);
 
   const persistCollection = useCallback(async <K extends SecurityCollectionKey>(key: K, items: SecurityState[K]) => {
-    if (!getAuthToken()) return;
+    if (!isSessionAuthenticated()) return;
     try {
       const response = await authFetch(`/api/security/${key}`, {
         method: 'PUT',

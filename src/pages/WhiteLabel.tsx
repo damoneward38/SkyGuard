@@ -32,8 +32,19 @@ import {
   Image as ImageIcon
 } from 'lucide-react';
 import { whiteLabelInfo } from '../data/features';
-import { authFetch, getAuthToken, skyguardApi } from '../services/skyguardApi';
+import { authFetch, isSessionAuthenticated, skyguardApi } from '../services/skyguardApi';
+import { useAuth } from '../hooks/useAuth';
 import { WhiteLabelSettings } from '../types';
+
+function safeHttpUrl(raw?: string): string {
+  if (!raw || typeof raw !== 'string') return '#';
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : '#';
+  } catch {
+    return '#';
+  }
+}
 
 export const DEFAULT_WHITE_LABEL_SETTINGS: WhiteLabelSettings = {
   companyName: 'SkyGuard Enterprise',
@@ -116,28 +127,33 @@ export default function WhiteLabel() {
   const [submittedProposal, setSubmittedProposal] = useState<any | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  const { user, isAuthenticated, isLoading: isAuthLoading } = useAuth();
+
   useEffect(() => {
-    if (!getAuthToken()) return;
+    if (isAuthLoading) return;
+    if (!isAuthenticated || !isSessionAuthenticated()) {
+      setSettings(DEFAULT_WHITE_LABEL_SETTINGS);
+      return;
+    }
     let mounted = true;
     authFetch('/api/whitelabel')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!mounted || !data?.config) return;
-        setSettings((prev) => ({
+        setSettings(() => ({
           ...DEFAULT_WHITE_LABEL_SETTINGS,
-          ...prev,
           ...data.config,
-          emailBranding: { ...DEFAULT_WHITE_LABEL_SETTINGS.emailBranding, ...(prev.emailBranding || {}), ...(data.config.emailBranding || {}) },
-          reportBranding: { ...DEFAULT_WHITE_LABEL_SETTINGS.reportBranding, ...(prev.reportBranding || {}), ...(data.config.reportBranding || {}) },
-          loginBranding: { ...DEFAULT_WHITE_LABEL_SETTINGS.loginBranding, ...(prev.loginBranding || {}), ...(data.config.loginBranding || {}) },
-          customSupport: { ...DEFAULT_WHITE_LABEL_SETTINGS.customSupport, ...(prev.customSupport || {}), ...(data.config.customSupport || {}) },
+          emailBranding: { ...DEFAULT_WHITE_LABEL_SETTINGS.emailBranding, ...(data.config.emailBranding || {}) },
+          reportBranding: { ...DEFAULT_WHITE_LABEL_SETTINGS.reportBranding, ...(data.config.reportBranding || {}) },
+          loginBranding: { ...DEFAULT_WHITE_LABEL_SETTINGS.loginBranding, ...(data.config.loginBranding || {}) },
+          customSupport: { ...DEFAULT_WHITE_LABEL_SETTINGS.customSupport, ...(data.config.customSupport || {}) },
         }));
       })
       .catch(() => {});
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [isAuthLoading, isAuthenticated, user?.id]);
 
   useEffect(() => {
     localStorage.setItem('skyguard_whitelabel_settings', JSON.stringify(settings));
@@ -426,10 +442,10 @@ export default function WhiteLabel() {
                     <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-4">
                       <div className="w-16 h-16 rounded-xl bg-white border border-slate-200 flex items-center justify-center p-2 overflow-hidden shadow-xs">
                         <img 
-                          src={settings.logo} 
+                          src={safeHttpUrl(settings.logo) === '#' ? DEFAULT_WHITE_LABEL_SETTINGS.logo : safeHttpUrl(settings.logo)} 
                           alt="Logo Preview" 
                           className="max-h-full max-w-full object-contain"
-                          onError={(e) => { (e.target as any).src = 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=120&auto=format&fit=crop&q=80'; }}
+                          onError={(e) => { (e.target as any).src = DEFAULT_WHITE_LABEL_SETTINGS.logo; }}
                         />
                       </div>
                       <div className="text-xs space-y-1">
@@ -980,7 +996,7 @@ export default function WhiteLabel() {
 
                   <div className="text-center text-[10px] text-slate-400 pt-2 border-t border-slate-100">
                     Protected by {settings.companyName} • 
-                    <a href={settings.loginBranding.customLegalLink} target="_blank" rel="noreferrer" className="text-blue-600 ml-1 hover:underline">
+                    <a href={safeHttpUrl(settings.loginBranding.customLegalLink)} target="_blank" rel="noopener noreferrer" className="text-blue-600 ml-1 hover:underline">
                       Sovereign Policy
                     </a>
                   </div>

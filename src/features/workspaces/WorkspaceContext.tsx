@@ -8,7 +8,7 @@ import {
   AlertIncident 
 } from '../../types';
 import { initialInventoryAssets, initialAlerts } from '../../services/mockSecurityApi';
-import { skyguardApi, authFetch, getAuthToken } from '../../services/skyguardApi';
+import { skyguardApi, authFetch, isSessionAuthenticated } from '../../services/skyguardApi';
 import { useAuth } from '../auth/AuthContext';
 
 function generateSecureHex(bytes = 3): string {
@@ -377,7 +377,7 @@ interface WorkspaceContextType {
 const WorkspaceContext = createContext<WorkspaceContextType | undefined>(undefined);
 
 export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { isAuthenticated, isLoading: isAuthLoading } = useAuth();
+  const { user, isAuthenticated, isLoading: isAuthLoading } = useAuth();
   const [workspaces, setWorkspaces] = useState<WorkspaceNode[]>(() => {
     const saved = localStorage.getItem('skyguard_workspaces');
     if (saved) {
@@ -411,8 +411,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   useEffect(() => {
     if (isAuthLoading) return;
-    if (!isAuthenticated || !getAuthToken()) {
+    if (!isAuthenticated || !isSessionAuthenticated()) {
       hasHydratedServerRef.current = false;
+      setWorkspaces(INITIAL_WORKSPACES);
+      setActiveWorkspaceId('workspace_123');
+      setAuditLogs(INITIAL_CANONICAL_AUDIT_LOGS);
       return;
     }
     let mounted = true;
@@ -425,16 +428,25 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (savedHierarchy && typeof savedHierarchy === 'object') {
         if (Array.isArray(savedHierarchy.workspaces) && savedHierarchy.workspaces.length > 0) {
           setWorkspaces(savedHierarchy.workspaces);
+        } else {
+          setWorkspaces(INITIAL_WORKSPACES);
         }
         if (typeof savedHierarchy.activeWorkspaceId === 'string' && savedHierarchy.activeWorkspaceId) {
           setActiveWorkspaceId(savedHierarchy.activeWorkspaceId);
+        } else {
+          setActiveWorkspaceId('workspace_123');
         }
+      } else {
+        setWorkspaces(INITIAL_WORKSPACES);
+        setActiveWorkspaceId('workspace_123');
       }
       if (audRes && Array.isArray(audRes.records) && audRes.records.length > 0) {
         const canonical = INITIAL_CANONICAL_AUDIT_LOGS.filter(
           (seed) => !audRes.records.some((rec: AuditLogRecord) => rec.id === seed.id)
         );
         setAuditLogs([...audRes.records, ...canonical]);
+      } else {
+        setAuditLogs(INITIAL_CANONICAL_AUDIT_LOGS);
       }
       hasHydratedServerRef.current = true;
     });
@@ -442,11 +454,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return () => {
       mounted = false;
     };
-  }, [isAuthLoading, isAuthenticated]);
+  }, [isAuthLoading, isAuthenticated, user?.id]);
 
   useEffect(() => {
     localStorage.setItem('skyguard_workspaces', JSON.stringify(workspaces));
-    if (hasHydratedServerRef.current && isAuthenticated && getAuthToken()) {
+    if (hasHydratedServerRef.current && isAuthenticated && isSessionAuthenticated()) {
       skyguardApi
         .saveWorkspaceUiState({
           workspaceHierarchy: { workspaces, activeWorkspaceId },

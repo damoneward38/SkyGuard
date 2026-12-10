@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ShieldCheck, Building2, Mail, Lock, User, ArrowRight, Check } from 'lucide-react';
+import { ShieldCheck, Building2, Mail, Lock, User, ArrowRight, Check, AlertTriangle } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 
 export default function Signup() {
@@ -12,20 +12,35 @@ export default function Signup() {
   const [company, setCompany] = useState('');
   const [plan, setPlan] = useState<'basic' | 'pro' | 'enterprise' | 'whitelabel'>('pro');
   const [password, setPassword] = useState('');
+  const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
+    setError(null);
+    if (!email.trim() || !password) {
+      setError('Work email address and passphrase are required.');
+      return;
+    }
+    if (password.length < 8) {
+      setError('Passphrase must be at least 8 characters long.');
+      return;
+    }
+
     setIsSubmitting(true);
-    await signup({
-      name: name || 'SecOps Admin',
-      email: email || 'admin@company.com',
-      company: company || 'Enterprise Corp',
-      plan,
-      role: 'admin',
-    });
-    setIsSubmitting(false);
-    navigate('/app/dashboard');
+    try {
+      await signup({
+        name: name.trim() || 'Tenant Owner',
+        email: email.trim(),
+        company: company.trim() || 'Enterprise Enclave',
+        password,
+        plan,
+      });
+      navigate('/app/dashboard', { replace: true });
+    } catch (err: any) {
+      setError(err?.message || 'Unable to provision isolated tenant enclave.');
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -46,6 +61,13 @@ export default function Signup() {
 
         {/* Form Container */}
         <div className="bg-white p-8 rounded-2xl border border-slate-200 shadow-sm">
+          {error && (
+            <div className="mb-4 p-3 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-red-600 flex-shrink-0" />
+              <span className="font-medium">{error}</span>
+            </div>
+          )}
+
           <form onSubmit={handleSignup} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
@@ -92,10 +114,11 @@ export default function Signup() {
                 <input
                   type="email"
                   required
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   className="w-full pl-9 pr-3 py-2.5 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 focus:outline-none focus:border-blue-500"
-                  placeholder="admin@enterprise.com"
+                  placeholder="owner@enterprise.com"
                 />
               </div>
             </div>
@@ -109,10 +132,12 @@ export default function Signup() {
                 <input
                   type="password"
                   required
+                  minLength={8}
+                  autoComplete="new-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full pl-9 pr-3 py-2.5 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 focus:outline-none focus:border-blue-500"
-                  placeholder="Minimum 12 characters"
+                  placeholder="Minimum 8 characters (12+ recommended)"
                 />
               </div>
             </div>
